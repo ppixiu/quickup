@@ -1,0 +1,6 @@
+[package]
+name = "launcher_app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

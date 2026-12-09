@@ -1,0 +1,6 @@
+[package]
+name = "clipboard"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

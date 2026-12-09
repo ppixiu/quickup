@@ -1,0 +1,6 @@
+[package]
+name = "platform_win"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

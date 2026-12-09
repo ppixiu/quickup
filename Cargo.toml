@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/launcher_app",
+    "apps/index_service",
+    "crates/*"
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+gpui-kit = { version = "0.13", features = ["gpui-fast"] }
+# 异步与并发
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+flume = "0.11"
+anyhow = "1"
+tracing = "0.1"
+
+# 序列化与搜索
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+nucleo-matcher = "0.3"
+pinyin = "0.10"
+
+# Windows 系统集成
+global-hotkey = "0.6"
+tray-icon = "0.19"
+xcap = "0.0.14"
+image = "0.25"
+rusqlite = { version = "0.32", features = ["bundled"] }
+blake3 = "1"
+
+[workspace.dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
+]
