@@ -4,3 +4,17 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+capture_ocr.workspace = true
+clipboard.workspace = true
+flume.workspace = true
+global-hotkey.workspace = true
+gpui-kit.workspace = true
+launcher_core.workspace = true
+launcher_protocol.workspace = true
+platform_win.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+tray-icon.workspace = true

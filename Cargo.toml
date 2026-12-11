@@ -11,16 +11,29 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+# 工作区内部 Crate 路径声明，统一供各成员按 workspace = true 引用
+launcher_protocol = { path = "crates/launcher_protocol" }
+launcher_core = { path = "crates/launcher_core" }
+platform_win = { path = "crates/platform_win" }
+clipboard = { path = "crates/clipboard" }
+capture_ocr = { path = "crates/capture_ocr" }
+
+# UI 框架
 gpui-kit = { version = "0.13", features = ["gpui-fast"] }
-# 异步与并发
+
+# 异步、并发与日志
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 flume = "0.11"
 anyhow = "1"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
 
-# 序列化与搜索
+# 序列化、配置与搜索
 serde = { version = "1", features = ["derive"] }
 bincode = "1"
+toml = "0.8"
+directories = "6"
 nucleo-matcher = "0.3"
 pinyin = "0.10"
 
