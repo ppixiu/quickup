@@ -64,13 +64,17 @@ fn create_pipe_instance(pipe_name: &str, first: bool) -> std::io::Result<NamedPi
 }
 
 /// 启动 Named Pipe 服务端主循环，持续接受来自 `launcher_app` 的并发连接
-pub async fn serve_named_pipe(index: Arc<RwLock<MultiVolumeIndex>>) -> Result<()> {
-    serve_named_pipe_on(DEFAULT_PIPE_NAME, index).await
+pub async fn serve_named_pipe(
+    index: Arc<RwLock<MultiVolumeIndex>>,
+    allow_ipc_shutdown: bool,
+) -> Result<()> {
+    serve_named_pipe_on(DEFAULT_PIPE_NAME, index, allow_ipc_shutdown).await
 }
 
 pub async fn serve_named_pipe_on(
     pipe_name: &str,
     index: Arc<RwLock<MultiVolumeIndex>>,
+    allow_ipc_shutdown: bool,
 ) -> Result<()> {
     #[cfg(windows)]
     {
@@ -100,7 +104,7 @@ pub async fn serve_named_pipe_on(
 
             let index_ref = index.clone();
             tokio::spawn(async move {
-                if let Err(err) = handle_client(connected, index_ref).await {
+                if let Err(err) = handle_client(connected, index_ref, allow_ipc_shutdown).await {
                     tracing::debug!(error = %err, "管道客户端连接结束");
                 }
             });
@@ -118,6 +122,7 @@ pub async fn serve_named_pipe_on(
 async fn handle_client(
     mut pipe: NamedPipeServer,
     index: Arc<RwLock<MultiVolumeIndex>>,
+    allow_ipc_shutdown: bool,
 ) -> Result<()> {
     let mut len_buf = [0u8; 4];
     loop {
@@ -139,8 +144,13 @@ async fn handle_client(
                 let out_frame = encode_frame(&IpcResponse::Ack)?;
                 let _ = pipe.write_all(&out_frame).await;
                 let _ = pipe.flush().await;
-                tracing::info!("收到 Shutdown 指令，索引服务即将优雅退出");
-                std::process::exit(0);
+                if allow_ipc_shutdown {
+                    tracing::info!("收到 Shutdown 指令，独立索引进程即将优雅退出");
+                    std::process::exit(0);
+                } else {
+                    tracing::debug!("Windows Service 模式忽略用户端 Shutdown 指令，保持常驻");
+                    continue;
+                }
             }
             Ok(req) => dispatch_request(req, &index),
             Err(err) => IpcResponse::Error(format!("解码请求失败: {err}")),
@@ -165,26 +175,20 @@ fn dispatch_request(req: IpcRequest, index: &Arc<RwLock<MultiVolumeIndex>>) -> I
             let stats = index.read().expect("索引读锁异常").stats();
             IpcResponse::Stats(stats)
         }
-        IpcRequest::UpdateExcludes { paths, extensions } => {
-            index
-                .write()
-                .expect("索引写锁异常")
-                .update_excludes(paths, extensions);
+        IpcRequest::UpdateExcludes(rules) => {
+            index.write().expect("索引写锁异常").update_excludes(&rules);
             IpcResponse::Ack
         }
-        IpcRequest::RebuildIndex {
-            scan_dirs,
-            exclude_paths,
-            exclude_extensions,
-        } => {
-            {
+        IpcRequest::RebuildIndex { scope, excludes } => {
+            let compiled = {
                 let mut guard = index.write().expect("索引写锁异常");
-                guard.update_excludes(exclude_paths, exclude_extensions);
-            }
-            // 在后台线程按盘流式重建索引，避免阻塞当前 IPC 管道响应
+                guard.update_excludes(&excludes);
+                guard.compiled_excludes()
+            };
+            // 在后台线程按盘逐卷流式重建索引，避免阻塞当前 IPC 管道响应
             let bg_index = index.clone();
             tokio::task::spawn_blocking(move || {
-                let (used_ntfs, watchers) = build_volumes_streaming(&scan_dirs, &bg_index);
+                let (used_ntfs, watchers) = build_volumes_streaming(&scope, &compiled, &bg_index);
                 if used_ntfs {
                     spawn_usn_watchers(watchers, bg_index);
                 }
@@ -212,7 +216,7 @@ mod tests {
         let srv_pipe = pipe_name.clone();
         let srv_idx = index.clone();
         let server_task = tokio::spawn(async move {
-            let _ = serve_named_pipe_on(&srv_pipe, srv_idx).await;
+            let _ = serve_named_pipe_on(&srv_pipe, srv_idx, true).await;
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;

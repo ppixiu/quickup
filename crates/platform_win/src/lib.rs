@@ -4,7 +4,7 @@
 
 pub mod apps;
 pub mod dialog;
-pub mod everything;
+pub mod drives;
 pub mod hotkey;
 pub mod icon_extract;
 pub mod shell;
@@ -13,15 +13,15 @@ pub mod window;
 
 pub use apps::{DiscoveredApp, scan_installed_apps};
 pub use dialog::{pick_exe_file_dialog, pick_folder_dialog};
-pub use everything::{
-    EverythingHit, EverythingSearchResult, EverythingStatus, detect_everything_exe,
-    query_everything, query_everything_status,
-};
+pub use drives::{LogicalDriveInfo, default_c_common_dirs, detect_logical_drives};
 pub use hotkey::{
     DoubleTapModifier, HotkeyBinding, HotkeyConflict, check_hotkey_conflict, parse_hotkey_binding,
 };
 pub use icon_extract::{ExtractedIcon, extract_file_icon, should_extract_native_icon};
-pub use shell::{launch_elevated, open_with_default_app, reveal_in_explorer};
+pub use shell::{
+    copy_text_to_clipboard, launch_elevated, open_with_default_app, reveal_in_explorer,
+    run_as_admin, show_file_properties, trim_process_working_set,
+};
 pub use system_thread::{HotkeyRecordEvent, SystemThreadHandle, spawn_system_thread};
 pub use window::{
     configure_quick_bar_window, force_foreground, hide_window, is_window_visible,

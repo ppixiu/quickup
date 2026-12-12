@@ -1,4 +1,5 @@
-//! QuickUp 主界面应用入口（普通权限常驻进程）
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! QuickUp 主界面应用入口（普通权限常驻进程，Release 模式静默无终端黑框）
 //!
 //! 负责初始化日志、核心引擎、独立 Win32 系统线程（热键/托盘），并在 GPUI 主线程
 //! 管理无边框快搜框（`QuickBar`）与设置窗口（`SettingsWindow`）。
@@ -6,6 +7,7 @@
 mod full_window;
 mod icon_cache;
 mod icons;
+mod preview_panel;
 mod quick_bar;
 mod settings_pages;
 mod settings_window;
@@ -24,6 +26,10 @@ use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
+type SettingsSlot = Rc<RefCell<Option<(AnyWindowHandle, Option<platform_win::NativeHwnd>)>>>;
+type FullWindowSlot =
+    Rc<RefCell<Option<(AnyWindowHandle, Entity<FullWindowView>, Option<platform_win::NativeHwnd>)>>>;
+
 fn main() -> Result<()> {
     // 1. 解析 Standard / Portable 路径并初始化引擎
     let exe_dir = std::env::current_exe()?
@@ -37,7 +43,10 @@ fn main() -> Result<()> {
     let file_appender = tracing_appender::rolling::daily(paths.logs_dir(), "quickup.log");
     let (non_blocking, _log_guard) = tracing_appender::non_blocking(file_appender);
     tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,gpui::fast::text=error")),
+        )
         .with(tracing_subscriber::fmt::layer())
         .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(non_blocking))
         .init();
@@ -66,8 +75,7 @@ fn main() -> Result<()> {
             let qb_hwnd_shared: Rc<RefCell<Option<platform_win::NativeHwnd>>> =
                 Rc::new(RefCell::new(None));
 
-            let settings_handle: Rc<RefCell<Option<(AnyWindowHandle, Option<platform_win::NativeHwnd>)>>> =
-                Rc::new(RefCell::new(None));
+            let settings_handle: SettingsSlot = Rc::new(RefCell::new(None));
             let open_settings_engine = engine.clone();
             let open_settings_sys = sys_handle.clone();
             let open_settings_slot = settings_handle.clone();
@@ -109,9 +117,7 @@ fn main() -> Result<()> {
             };
 
             // 大结果浏览窗单实例调度通道（Ctrl+Enter 从快搜框带入当前查询词无缝展开，并自动隐藏快搜框）
-            let full_slot: Rc<
-                RefCell<Option<(AnyWindowHandle, Entity<FullWindowView>, Option<platform_win::NativeHwnd>)>>,
-            > = Rc::new(RefCell::new(None));
+            let full_slot: FullWindowSlot = Rc::new(RefCell::new(None));
             let open_full_engine = engine.clone();
             let open_full_slot = full_slot.clone();
             let open_full_qb = qb_hwnd_shared.clone();
@@ -186,12 +192,13 @@ fn main() -> Result<()> {
             let loop_settings_cb = open_settings_cb.clone();
             let loop_qb_slot = qb_hwnd_shared.clone();
             let loop_engine_quit = engine.clone();
+            let loop_sys_handle = sys_handle.clone();
             cx.spawn(async move |cx| {
                 let Ok((qb_window, qb_view)) = quick_bar_task.await else {
                     tracing::error!("创建 QuickBar 窗口失败");
                     return;
                 };
-                // 缓存原生 HWND，所有 Win32 显隐/强聚焦均在 GPUI App 借用之外调用以杜绝重入
+                // 缓存原生 HWND，并注册给底层鼠标钩子启用“点击外部区域自动隐藏”
                 let qb_hwnd = qb_window
                     .update(cx, |_, _, cx| qb_view.read(cx).hwnd())
                     .ok()
@@ -199,6 +206,7 @@ fn main() -> Result<()> {
                 *loop_qb_slot.borrow_mut() = qb_hwnd;
                 if let Some(h) = qb_hwnd {
                     let _ = platform_win::configure_quick_bar_window(h);
+                    loop_sys_handle.set_quick_bar_hwnd(h);
                     if show_on_boot {
                         let _ = platform_win::show_and_focus_window(h);
                     }
@@ -226,11 +234,11 @@ fn main() -> Result<()> {
                             }
                         }
                         SystemEvent::OpenSettings => {
-                            let _ = cx.update(|cx| (loop_settings_cb)(cx));
+                            cx.update(|cx| (loop_settings_cb)(cx));
                         }
                         SystemEvent::QuitApp => {
                             loop_engine_quit.shutdown_index_service();
-                            let _ = cx.update(|cx| cx.quit());
+                            cx.update(|cx| cx.quit());
                             break;
                         }
                         _ => {}
@@ -262,14 +270,14 @@ fn create_settings_window_task(
     )
 }
 
-/// 创建单实例大结果浏览窗口的异步任务（左侧分类侧边栏 + 右侧列表采用 1040x660 尺寸）
+/// 创建单实例大结果浏览窗口的异步任务（左侧分类侧边栏 + 中部列表 + 右侧可折叠预览栏）
 fn create_full_window_task(
     engine: Arc<LauncherEngine>,
     initial_query: String,
     open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<FullWindowView>)>> {
-    let bounds = Bounds::centered(None, size(px(1040.), px(660.)), cx);
+    let bounds = Bounds::centered(None, size(px(1160.), px(680.)), cx);
     gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

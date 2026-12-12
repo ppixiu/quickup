@@ -3,6 +3,10 @@ name = "launcher_app"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "quickup"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 flume.workspace = true

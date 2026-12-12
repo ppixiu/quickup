@@ -183,7 +183,7 @@ fn hicon_to_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Optio
     }
 
     // 兼容传统 24 位无 Alpha 通道的旧式程序图标：用 `hbmMask` 补回透明度
-    let all_zero_alpha = pixels.chunks_exact(4).all(|px| px[3] == 0);
+    let all_zero_alpha = pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
     if all_zero_alpha && !info.hbmMask.is_invalid() {
         let mut mask = vec![0u8; byte_len];
         let mask_lines = unsafe {
@@ -198,15 +198,20 @@ fn hicon_to_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Optio
             )
         };
         if mask_lines > 0 {
-            for (px, m) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+            for (px, m) in pixels
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(mask.as_chunks::<4>().0.iter())
+            {
                 if m[0] == 0 {
                     px[3] = 255;
                 } else {
-                    px.copy_from_slice(&[0, 0, 0, 0]);
+                    *px = [0, 0, 0, 0];
                 }
             }
         } else {
-            for px in pixels.chunks_exact_mut(4) {
+            for px in pixels.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }
@@ -240,7 +245,7 @@ mod tests {
         assert!(icon.width >= 16 && icon.height >= 16);
         assert_eq!(icon.bgra_pixels.len(), (icon.width * icon.height * 4) as usize);
         assert!(
-            icon.bgra_pixels.chunks_exact(4).any(|px| px[3] > 0),
+            icon.bgra_pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
             "提取出的图标不应全透明"
         );
     }

@@ -109,3 +109,118 @@ pub fn launch_elevated(exe_path: &Path, args: Option<&str>) -> Result<()> {
         anyhow::bail!("当前仅支持 Windows 平台提权启动")
     }
 }
+
+/// 以管理员身份（UAC）正常前台运行指定可执行程序或脚本
+pub fn run_as_admin(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let verb = to_wide_null("runas");
+        let target = to_wide_null(path.as_os_str());
+        let ret = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        anyhow::ensure!(
+            ret.0 as isize > 32,
+            "以管理员身份运行失败 (code={}): {}",
+            ret.0 as isize,
+            path.display()
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        anyhow::bail!("当前仅支持 Windows 平台")
+    }
+}
+
+/// 弹出 Windows 系统原生文件/目录属性对话框
+pub fn show_file_properties(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
+        let target = to_wide_null(path.as_os_str());
+        let ok = unsafe {
+            SHObjectProperties(None, SHOP_FILEPATH, PCWSTR(target.as_ptr()), PCWSTR::null())
+        };
+        anyhow::ensure!(ok.as_bool(), "打开文件属性对话框失败: {}", path.display());
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        anyhow::bail!("当前仅支持 Windows 平台")
+    }
+}
+
+/// 将 UTF-8 文本写入 Windows 系统剪贴板（`CF_UNICODETEXT`）
+pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+        const CF_UNICODETEXT: u32 = 13;
+
+        let wide = to_wide_null(text);
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+        unsafe {
+            OpenClipboard(None).context("打开系统剪贴板失败")?;
+            let _ = EmptyClipboard();
+            let hmem = match GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = CloseClipboard();
+                    return Err(err.into());
+                }
+            };
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                let _ = CloseClipboard();
+                anyhow::bail!("锁定剪贴板全局内存失败");
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_err() {
+                let _ = GlobalFree(Some(hmem));
+                let _ = CloseClipboard();
+                anyhow::bail!("写入剪贴板数据失败");
+            }
+            let _ = CloseClipboard();
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        anyhow::bail!("当前仅支持 Windows 平台")
+    }
+}
+
+/// 主动裁剪当前进程的工作集内存（释放大块索引缓冲后立即归还闲置物理内存页给操作系统）
+pub fn trim_process_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Memory::{
+            SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}

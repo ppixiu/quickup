@@ -78,7 +78,7 @@ impl Storage {
             .context("执行数据库 v1 迁移失败")?;
         }
 
-        debug_assert!(LATEST_SCHEMA_VERSION >= 1);
+        const { assert!(LATEST_SCHEMA_VERSION >= 1) };
         Ok(())
     }
 }

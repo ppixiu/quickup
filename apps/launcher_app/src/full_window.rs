@@ -4,16 +4,20 @@
 
 use crate::icon_cache::{NativeIconCache, global_icon_cache};
 use crate::icons::{FileCategory, render_item_icon, render_keycap};
+use crate::preview_panel::{
+    FilePreviewData, load_file_preview, render_context_menu_overlay, render_preview_panel,
+};
 use crate::quick_bar::extract_native_hwnd;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
-use launcher_core::ItemKind;
+use launcher_core::actions::{ActionContext, ContextAction};
 use launcher_core::engine::{FileBackendStatus, LauncherEngine};
-use launcher_protocol::{FileHit, SearchScope};
+use launcher_core::{ItemKind, SearchAction};
+use launcher_protocol::{FileHit, SearchResponse, SearchScope, SortMode};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,11 +48,17 @@ pub struct FullWindowView {
     total_hits: u64,
     has_more: bool,
     category: FileCategory,
+    sort_mode: SortMode,
     selected_index: usize,
     scroll_handle: UniformListScrollHandle,
     search_gen: u64,
     searching: bool,
     _search_task: Option<Task<()>>,
+    show_preview: bool,
+    preview_data: Option<FilePreviewData>,
+    preview_gen: u64,
+    _preview_task: Option<Task<()>>,
+    context_menu: Option<(ActionContext, Point<Pixels>, Vec<ContextAction>)>,
     backend_status: FileBackendStatus,
     notice: Option<SharedString>,
     open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
@@ -83,6 +93,13 @@ impl FullWindowView {
             _ => {}
         });
 
+        // 窗口激活时自动刷新自研索引状态，确保大窗口状态指示始终实时同步
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_backend_status_async(cx);
+            }
+        });
+
         // 拦截关闭按钮改为异步隐藏复用，保持单实例
         window.on_window_should_close(cx, |window, _| {
             if let Some(h) = extract_native_hwnd(window) {
@@ -100,15 +117,21 @@ impl FullWindowView {
             total_hits: 0,
             has_more: false,
             category: FileCategory::All,
+            sort_mode: SortMode::Relevance,
             selected_index: 0,
             scroll_handle: UniformListScrollHandle::new(),
             search_gen: 0,
             searching: false,
             _search_task: None,
+            show_preview: true,
+            preview_data: None,
+            preview_gen: 0,
+            _preview_task: None,
+            context_menu: None,
             backend_status,
             notice: None,
             open_settings_cb,
-            _subscriptions: vec![input_sub],
+            _subscriptions: vec![input_sub, activation_sub],
         };
         view.run_fresh_query(&initial_query, true, cx);
         view
@@ -136,19 +159,33 @@ impl FullWindowView {
     }
 
     fn current_scope(&self) -> SearchScope {
-        self.category.to_scope()
+        self.category.to_scope(self.sort_mode)
     }
 
-    /// 离主线程异步检索（键入时带 60ms 防抖，切换过滤或首次打开时立即执行）
+    fn refresh_backend_status_async(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let status = cx.background_executor().spawn(async move { engine.backend_status() }).await;
+            let _ = this.update(cx, |view, cx| {
+                view.backend_status = status;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 离主线程异步检索（兼容「应用程序」与各类全盘文件分类，加载完成后自动刷新右侧预览栏）
     fn run_fresh_query(&mut self, query: &str, immediate: bool, cx: &mut Context<Self>) {
         self.search_gen = self.search_gen.wrapping_add(1);
         let epoch = self.search_gen;
         self.searching = true;
+        self.context_menu = None;
         self.selected_index = 0;
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
 
         let query_owned = query.to_string();
+        let category = self.category;
         let scope = self.current_scope();
         let engine = self.engine.clone();
         self._search_task = Some(cx.spawn(async move |this, cx| {
@@ -161,7 +198,29 @@ impl FullWindowView {
                 .background_executor()
                 .spawn(async move {
                     let status = engine.backend_status();
-                    let res = engine.search_files_paged(&query_owned, 0, PAGE_SIZE, scope);
+                    let res = if category == FileCategory::App {
+                        engine.search_apps_only(&query_owned, 200).map(|apps| {
+                            let items: Vec<FileHit> = apps
+                                .into_iter()
+                                .filter_map(|a| {
+                                    let path = match a.primary_action {
+                                        SearchAction::OpenPath(p) => p.display().to_string(),
+                                        _ => return None,
+                                    };
+                                    Some(FileHit {
+                                        name: a.title,
+                                        full_path: path,
+                                        is_dir: false,
+                                        score: a.score,
+                                    })
+                                })
+                                .collect();
+                            let total = items.len() as u64;
+                            SearchResponse { req_id: 0, total_hits: total, items, has_more: false }
+                        })
+                    } else {
+                        engine.search_files_paged(&query_owned, 0, PAGE_SIZE, scope)
+                    };
                     (status, res)
                 })
                 .await;
@@ -178,13 +237,15 @@ impl FullWindowView {
                         view.total_hits = resp.total_hits;
                         view.has_more = resp.has_more;
                         view.notice = None;
+                        view.load_preview_for_selected(cx);
                     }
                     Err(err) => {
                         view.hits.clear();
                         view.total_hits = 0;
                         view.has_more = false;
+                        view.preview_data = None;
                         view.notice = Some(
-                            format!("文件检索后端未就绪（{err}），请前往「设置」启动 Everything 或内置索引服务").into(),
+                            format!("自研索引暂未就绪（{err}），请前往「设置」检查索引盘符或触发重建").into(),
                         );
                     }
                 }
@@ -376,6 +437,82 @@ impl FullWindowView {
                     ),
             )
     }
+
+    /// 选中指定行并异步加载右侧详情/预览数据
+    fn select_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.selected_index = idx;
+        self.scroll_handle.scroll_to_item(idx, ScrollStrategy::Nearest);
+        self.load_preview_for_selected(cx);
+        cx.notify();
+    }
+
+    fn load_preview_for_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.show_preview {
+            return;
+        }
+        let Some(hit) = self.hits.get(self.selected_index).cloned() else {
+            self.preview_data = None;
+            return;
+        };
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let epoch = self.preview_gen;
+        self._preview_task = Some(cx.spawn(async move |this, cx| {
+            let path = PathBuf::from(&hit.full_path);
+            let data = cx
+                .background_executor()
+                .spawn(async move { load_file_preview(&path, &hit.name, hit.is_dir) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.preview_gen != epoch {
+                    return;
+                }
+                view.preview_data = Some(data);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn build_hit_action_ctx(&self, idx: usize) -> Option<ActionContext> {
+        let hit = self.hits.get(idx)?;
+        let kind = if self.category == FileCategory::App {
+            ItemKind::Application
+        } else if hit.is_dir {
+            ItemKind::Directory
+        } else {
+            ItemKind::File
+        };
+        Some(ActionContext::from_path(
+            hit.name.clone(),
+            kind,
+            PathBuf::from(&hit.full_path),
+            hit.is_dir,
+        ))
+    }
+
+    fn open_context_menu(&mut self, idx: usize, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.select_index(idx, cx);
+        let Some(ctx) = self.build_hit_action_ctx(idx) else {
+            return;
+        };
+        let actions = self.engine.context_actions_for(&ctx);
+        if !actions.is_empty() {
+            self.context_menu = Some((ctx, pos, actions));
+            cx.notify();
+        }
+    }
+
+    fn run_context_action(&mut self, action_id: String, ctx: ActionContext, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let engine = self.engine.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = engine.execute_context_action(&action_id, &ctx) {
+                    tracing::error!(error = %err, action_id, "执行大窗口右键动作失败");
+                }
+            })
+            .detach();
+        cx.notify();
+    }
 }
 
 impl Render for FullWindowView {
@@ -384,42 +521,46 @@ impl Render for FullWindowView {
         let total = self.total_hits;
         let has_more = self.has_more;
         let current_cat = self.category;
-        let stats_text = if self.backend_status.active_name == "Everything" {
-            "当前引擎：Everything（实时全盘）".to_string()
-        } else if let Some(s) = &self.backend_status.service_builtin {
+        let current_sort = self.sort_mode;
+        let show_preview = self.show_preview;
+        let stats_text = if let Some(s) = &self.backend_status.service_builtin {
             if s.used_ntfs {
-                format!("当前引擎：独立 NTFS 服务（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
+                format!("自研独立 NTFS 实时服务（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
             } else {
-                format!("当前引擎：独立索引服务（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
+                format!("自研独立索引服务（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
             }
         } else if let Some(s) = &self.backend_status.local_builtin {
-            format!("当前引擎：进程内全盘索引（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
+            format!("自研进程内索引（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
         } else {
-            format!("当前引擎：{}", self.backend_status.active_name)
+            format!("当前状态：{}", self.backend_status.active_name)
         };
-        let is_offline = self.backend_status.active_name.contains("未");
+        let is_offline = self.backend_status.active_name.contains("初始化");
+        let preview_native_icon = self
+            .preview_data
+            .as_ref()
+            .filter(|d| !d.is_dir)
+            .and_then(|d| self.icon_cache.get_or_request(&d.path, cx));
+        let preview_ctx_for_bar = self.build_hit_action_ctx(self.selected_index);
+        let engine_for_pv = self.engine.clone();
 
         v_flex()
             .id("full-window-root")
+            .relative()
             .key_context("FullWindow")
             .on_action(cx.listener(|this, _: &FullPrev, _, cx| {
                 if !this.hits.is_empty() {
-                    this.selected_index = if this.selected_index == 0 {
+                    let next = if this.selected_index == 0 {
                         this.hits.len() - 1
                     } else {
                         this.selected_index - 1
                     };
-                    this.scroll_handle
-                        .scroll_to_item(this.selected_index, ScrollStrategy::Nearest);
-                    cx.notify();
+                    this.select_index(next, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FullNext, _, cx| {
                 if !this.hits.is_empty() {
-                    this.selected_index = (this.selected_index + 1) % this.hits.len();
-                    this.scroll_handle
-                        .scroll_to_item(this.selected_index, ScrollStrategy::Nearest);
-                    cx.notify();
+                    let next = (this.selected_index + 1) % this.hits.len();
+                    this.select_index(next, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FullOpenSelected, window, cx| {
@@ -428,8 +569,11 @@ impl Render for FullWindowView {
             .on_action(cx.listener(|this, _: &FullRevealSelected, window, cx| {
                 this.reveal_selected(window, cx);
             }))
-            .on_action(cx.listener(|_, _: &FullHide, window, _| {
-                if let Some(h) = extract_native_hwnd(window) {
+            .on_action(cx.listener(|this, _: &FullHide, window, cx| {
+                if this.context_menu.is_some() {
+                    this.context_menu = None;
+                    cx.notify();
+                } else if let Some(h) = extract_native_hwnd(window) {
                     let _ = platform_win::hide_window(h);
                 }
             }))
@@ -468,15 +612,40 @@ impl Render for FullWindowView {
                                             .child(Input::new(&self.input).cleanable(true)),
                                     )
                                     .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(cx.theme().secondary)
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(current_cat.label()),
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .children(
+                                                [SortMode::Relevance, SortMode::NameAsc, SortMode::PathShallow]
+                                                    .into_iter()
+                                                    .map(|mode| {
+                                                        let btn = Button::new(("sort-mode", mode as usize))
+                                                            .small()
+                                                            .label(mode.label())
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                if this.sort_mode != mode {
+                                                                    this.sort_mode = mode;
+                                                                    let q = this.input.read(cx).value().to_string();
+                                                                    this.run_fresh_query(&q, true, cx);
+                                                                }
+                                                            }));
+                                                        if mode == current_sort { btn.primary() } else { btn }
+                                                    }),
+                                            ),
                                     )
+                                    .child({
+                                        let btn = Button::new("toggle-preview-pane")
+                                            .small()
+                                            .label("预览")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_preview = !this.show_preview;
+                                                if this.show_preview {
+                                                    this.load_preview_for_selected(cx);
+                                                }
+                                                cx.notify();
+                                            }));
+                                        if show_preview { btn.primary() } else { btn }
+                                    })
                                     .child(
                                         Button::new("refresh-full")
                                             .small()
@@ -487,54 +656,79 @@ impl Render for FullWindowView {
                                             })),
                                     ),
                             )
-                            // 右侧中部虚拟化文件列表
+                            // 中部列表 + 右侧可折叠文件信息与内容预览栏
                             .child(
-                                div()
-                                    .relative()
+                                h_flex()
                                     .flex_1()
                                     .min_h_0()
-                                    .px_2()
-                                    .py_1p5()
-                                    .child(if let Some(msg) = &self.notice {
-                                        v_flex()
-                                            .size_full()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap_2()
-                                            .p_6()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(msg.clone())
-                                            .into_any_element()
-                                    } else if loaded == 0 {
-                                        v_flex()
-                                            .size_full()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap_2()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                Icon::new(IconName::Folder)
-                                                    .size(px(28.))
-                                                    .text_color(cx.theme().muted_foreground.opacity(0.4)),
-                                            )
-                                            .child(div().text_sm().child("当前分类下未匹配到文件或目录"))
-                                            .into_any_element()
-                                    } else {
-                                        uniform_list(
-                                            "full-results",
-                                            loaded,
-                                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                                                range
-                                                    .map(|idx| render_hit_row(this, idx, cx))
-                                                    .collect::<Vec<_>>()
-                                            }),
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .px_2()
+                                            .py_1p5()
+                                            .child(if let Some(msg) = &self.notice {
+                                                v_flex()
+                                                    .size_full()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_2()
+                                                    .p_6()
+                                                    .text_sm()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(msg.clone())
+                                                    .into_any_element()
+                                            } else if loaded == 0 {
+                                                v_flex()
+                                                    .size_full()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_2()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(
+                                                        Icon::new(IconName::Folder)
+                                                            .size(px(28.))
+                                                            .text_color(cx.theme().muted_foreground.opacity(0.4)),
+                                                    )
+                                                    .child(div().text_sm().child("当前分类下未匹配到条目"))
+                                                    .into_any_element()
+                                            } else {
+                                                uniform_list(
+                                                    "full-results",
+                                                    loaded,
+                                                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                                                        range
+                                                            .map(|idx| render_hit_row(this, idx, cx))
+                                                            .collect::<Vec<_>>()
+                                                    }),
+                                                )
+                                                .size_full()
+                                                .track_scroll(&self.scroll_handle)
+                                                .into_any_element()
+                                            })
+                                            .vertical_scrollbar(&self.scroll_handle),
+                                    )
+                                    .children(show_preview.then(|| {
+                                        let ctx_opt = preview_ctx_for_bar.clone();
+                                        let eng = engine_for_pv.clone();
+                                        render_preview_panel(
+                                            self.preview_data.as_ref(),
+                                            preview_native_icon,
+                                            move |action_id, cx| {
+                                                if let Some(ctx) = ctx_opt.clone() {
+                                                    let eng = eng.clone();
+                                                    cx.background_executor()
+                                                        .spawn(async move {
+                                                            let _ = eng.execute_context_action(action_id, &ctx);
+                                                        })
+                                                        .detach();
+                                                }
+                                            },
+                                            cx,
                                         )
-                                        .size_full()
-                                        .track_scroll(&self.scroll_handle)
-                                        .into_any_element()
-                                    })
-                                    .vertical_scrollbar(&self.scroll_handle),
+                                    })),
                             )
                             // 右侧底部状态与分页加载栏
                             .child(
@@ -572,6 +766,24 @@ impl Render for FullWindowView {
                             ),
                     ),
             )
+            // 右键快捷操作浮层菜单
+            .children(self.context_menu.as_ref().map(|(ctx, pos, actions)| {
+                let ctx_clone = ctx.clone();
+                render_context_menu_overlay(
+                    actions,
+                    *pos,
+                    920.,
+                    450.,
+                    |this: &mut Self, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    },
+                    move |this: &mut Self, action_id, cx| {
+                        this.run_context_action(action_id, ctx_clone.clone(), cx);
+                    },
+                    cx,
+                )
+            }))
     }
 }
 
@@ -582,6 +794,7 @@ fn render_hit_row(
 ) -> AnyElement {
     let hit = &this.hits[idx];
     let is_selected = idx == this.selected_index;
+    let menu_open = this.context_menu.is_some();
     let path_for_open = PathBuf::from(&hit.full_path);
     let path_for_reveal = path_for_open.clone();
     let native_icon = if hit.is_dir {
@@ -608,21 +821,26 @@ fn render_hit_row(
                     cx.theme().transparent
                 })
                 .hover(|s| {
-                    if is_selected {
+                    if is_selected || menu_open {
                         s
                     } else {
                         s.bg(cx.theme().secondary.opacity(0.5))
                     }
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_index = idx;
-                    let target = path_for_open.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = platform_win::open_with_default_app(&target);
-                        })
-                        .detach();
-                    cx.notify();
+                // 单击选中并刷新右侧预览栏，双击直接默认程序打开，右键弹出解耦菜单
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.select_index(idx, cx);
+                    if ev.click_count >= 2 {
+                        let target = path_for_open.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = platform_win::open_with_default_app(&target);
+                            })
+                            .detach();
+                    }
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.open_context_menu(idx, ev.position, cx);
                 }))
                 .child(
                     div()

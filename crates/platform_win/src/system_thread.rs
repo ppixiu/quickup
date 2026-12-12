@@ -10,7 +10,7 @@ use crate::hotkey::{
 use anyhow::{Context, Result};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
@@ -63,6 +63,8 @@ struct HookContext {
 }
 
 static HOOK_CTX: OnceLock<HookContext> = OnceLock::new();
+/// 快搜框原生句柄（用于可见态下检测点击外部区域并立即自动隐藏，无锁读取零开销）
+static QUICK_BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[cfg(windows)]
 fn wake_system_thread(tid: u32) {
@@ -111,6 +113,11 @@ impl SystemThreadHandle {
         let _ = self.cmd_tx.send(SystemCommand::StopRecording);
         #[cfg(windows)]
         wake_system_thread(self.win32_tid.load(Ordering::Acquire));
+    }
+
+    /// 注册快搜框原生句柄，启用“鼠标点击窗口外部自动隐藏”能力
+    pub fn set_quick_bar_hwnd(&self, hwnd: crate::NativeHwnd) {
+        QUICK_BAR_HWND.store(hwnd.0, Ordering::Release);
     }
 
     /// 精确探测某个候选快捷键是否与系统或其他软件冲突（自动临时避开 QuickUp 自身已注册热键）
@@ -202,13 +209,15 @@ fn run_system_loop(
     {
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, GetMessageW, MSG, SetWindowsHookExW, TranslateMessage,
-            UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
         };
         let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), None, 0) }
             .ok();
         if hook.is_none() {
             tracing::warn!("安装 WH_KEYBOARD_LL 钩子失败，双击修饰键快捷键将不可用");
         }
+        let mouse_hook =
+            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), None, 0) }.ok();
 
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
@@ -269,6 +278,11 @@ fn run_system_loop(
             );
         }
 
+        if let Some(h) = mouse_hook {
+            unsafe {
+                let _ = UnhookWindowsHookEx(h);
+            }
+        }
         if let Some(h) = hook {
             unsafe {
                 let _ = UnhookWindowsHookEx(h);
@@ -370,6 +384,46 @@ unsafe extern "system" fn keyboard_ll_proc(
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// 低级鼠标钩子：仅在快搜框可见且用户点击其外接矩形外部时立即异步隐藏快搜框
+#[cfg(windows)]
+unsafe extern "system" fn mouse_ll_proc(
+    code: i32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetWindowRect, HC_ACTION, IsWindowVisible, MSLLHOOKSTRUCT, SW_HIDE,
+        ShowWindowAsync, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+    };
+
+    if code == HC_ACTION as i32 {
+        let msg = wparam.0 as u32;
+        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+            let raw_hwnd = QUICK_BAR_HWND.load(Ordering::Acquire);
+            if raw_hwnd != 0 {
+                let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+                if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                    let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                    let mut rect = RECT::default();
+                    if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
+                        let inside = ms.pt.x >= rect.left
+                            && ms.pt.x <= rect.right
+                            && ms.pt.y >= rect.top
+                            && ms.pt.y <= rect.bottom;
+                        if !inside {
+                            unsafe {
+                                let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
 fn drain_platform_events(
     active_combo_id: Option<u32>,
     id_toggle: &tray_icon::menu::MenuId,
@@ -410,7 +464,7 @@ fn build_default_tray_icon() -> Result<Icon> {
     for y in 0..SIZE {
         for x in 0..SIZE {
             let idx = ((y * SIZE + x) * 4) as usize;
-            let in_corner = (x < 2 || x > 13) && (y < 2 || y > 13);
+            let in_corner = !(2..=13).contains(&x) && !(2..=13).contains(&y);
             if in_corner {
                 continue;
             }

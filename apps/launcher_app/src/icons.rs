@@ -7,10 +7,11 @@ use launcher_core::ItemKind;
 use launcher_protocol::SearchScope;
 use std::sync::Arc;
 
-/// 大结果窗顶部分类筛选标签
+/// 大结果窗左侧分类导航标签
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileCategory {
     All,
+    App,
     Folder,
     Document,
     Image,
@@ -20,8 +21,9 @@ pub enum FileCategory {
 }
 
 impl FileCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::All,
+        Self::App,
         Self::Folder,
         Self::Document,
         Self::Image,
@@ -33,6 +35,7 @@ impl FileCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "全部文件",
+            Self::App => "应用程序",
             Self::Folder => "文件夹",
             Self::Document => "文档",
             Self::Image => "图片",
@@ -46,6 +49,7 @@ impl FileCategory {
     pub fn icon_and_color(self, cx: &App) -> (IconName, Hsla) {
         match self {
             Self::All => (IconName::Search, cx.theme().primary),
+            Self::App => (IconName::AppWindow, rgb(0x3b82f6).into()),
             Self::Folder => (IconName::Folder, rgb(0xf59e0b).into()),
             Self::Document => (IconName::FileText, rgb(0x0ea5e9).into()),
             Self::Image => (IconName::Image, rgb(0xec4899).into()),
@@ -55,14 +59,15 @@ impl FileCategory {
         }
     }
 
-    /// 转换为通用 `SearchScope`（同时兼容 Everything 与内置索引）
-    pub fn to_scope(self) -> SearchScope {
+    /// 转换为通用 `SearchScope`
+    pub fn to_scope(self, sort_mode: launcher_protocol::SortMode) -> SearchScope {
         let exts: &[&str] = match self {
-            Self::All => &[],
+            Self::All | Self::App => &[],
             Self::Folder => {
                 return SearchScope {
                     extensions: Vec::new(),
                     dirs_only: true,
+                    sort_mode,
                 };
             }
             Self::Document => &[
@@ -82,6 +87,7 @@ impl FileCategory {
         SearchScope {
             extensions: exts.iter().map(|s| (*s).to_string()).collect(),
             dirs_only: false,
+            sort_mode,
         }
     }
 }

@@ -1,11 +1,11 @@
 //! QuickUp 偏好设置窗口（`SettingsWindow`）
 //!
-//! 采用左侧四分页侧边栏 + 右侧可视化配置控件布局，支持防误触底层快捷键录制、
-//! Win32 系统全局快捷键冲突探测、原生文件/目录选择及标签芯片管理。
+//! 左侧四分页侧边栏 + 右侧可视化配置控件，支持防误触底层快捷键录制、系统全局冲突探测、
+//! 本机逻辑盘符自动检测与勾选、C 盘常规目录开关、五模式排除规则及解耦右键菜单开关。
 
 use crate::quick_bar::extract_native_hwnd;
 use crate::settings_pages::{
-    render_engine_page, render_general_page, render_rules_page, render_storage_page,
+    render_general_page, render_index_scope_page, render_rules_page, render_storage_page,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,9 +13,12 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
-use launcher_core::config::FileSearchBackendMode;
 use launcher_core::engine::{FileBackendStatus, LauncherEngine};
-use platform_win::{HotkeyConflict, HotkeyRecordEvent, SystemThreadHandle, parse_hotkey_binding};
+use launcher_protocol::{ExcludeRules, IndexScopeSpec};
+use platform_win::{
+    HotkeyConflict, HotkeyRecordEvent, LogicalDriveInfo, SystemThreadHandle, detect_logical_drives,
+    parse_hotkey_binding,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,33 +26,33 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     General,
-    SearchEngine,
-    IndexRules,
+    IndexScope,
+    ExcludeRules,
     Storage,
 }
 
 impl SettingsTab {
     pub(crate) const ALL: [Self; 4] = [
         Self::General,
-        Self::SearchEngine,
-        Self::IndexRules,
+        Self::IndexScope,
+        Self::ExcludeRules,
         Self::Storage,
     ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::General => "常规与快捷键",
-            Self::SearchEngine => "文件搜索引擎",
-            Self::IndexRules => "索引与排除规则",
+            Self::IndexScope => "索引盘符与服务",
+            Self::ExcludeRules => "多模式排除规则",
             Self::Storage => "存储与运行信息",
         }
     }
 
     pub(crate) fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "调整快搜展示条数、中文拼音开关与全局唤醒快捷键",
-            Self::SearchEngine => "配置 Everything 与内置全盘索引路由策略及服务运维",
-            Self::IndexRules => "通过可视化目录与标签芯片管理扫描范围和排除规则",
+            Self::General => "配置快搜展示条数、中文拼音、唤醒快捷键与右键菜单操作项",
+            Self::IndexScope => "自动检测本机盘符并勾选索引磁盘、配置 C 盘策略与独立 NTFS 服务",
+            Self::ExcludeRules => "按精确路径、目录名、后缀名、通配符与隐藏属性精细剪枝排除",
             Self::Storage => "查看运行模式并快速打开配置、数据库与运行日志目录",
         }
     }
@@ -57,8 +60,8 @@ impl SettingsTab {
     pub(crate) fn icon(self) -> IconName {
         match self {
             Self::General => IconName::Settings,
-            Self::SearchEngine => IconName::Search,
-            Self::IndexRules => IconName::FileCode,
+            Self::IndexScope => IconName::Search,
+            Self::ExcludeRules => IconName::FileCode,
             Self::Storage => IconName::Folder,
         }
     }
@@ -68,26 +71,27 @@ pub struct SettingsView {
     pub(crate) engine: Arc<LauncherEngine>,
     sys_handle: SystemThreadHandle,
     active_tab: SettingsTab,
-    // 常规与快捷键结构化状态
+    // 常规、快捷键与右键菜单配置
     pub(crate) quick_limit: usize,
     pub(crate) silent_tray_start: bool,
     pub(crate) enable_pinyin: bool,
+    pub(crate) disabled_actions: Vec<String>,
     pub(crate) recorded_hotkey: String,
     pub(crate) recording: bool,
     pub(crate) recorder_hint: Option<SharedString>,
     pub(crate) hotkey_conflict: HotkeyConflict,
     pub(crate) hotkey_verified_clean: bool,
     _record_task: Option<Task<()>>,
-    // 搜索引擎与规则可视化状态
-    pub(crate) backend_mode: FileSearchBackendMode,
+    // 自研索引盘符、目录与状态
+    pub(crate) detected_drives: Vec<LogicalDriveInfo>,
+    pub(crate) index_scope: IndexScopeSpec,
     pub(crate) backend_status: FileBackendStatus,
-    pub(crate) everything_path_input: Entity<InputState>,
-    pub(crate) index_dirs: Vec<String>,
-    pub(crate) exclude_dirs: Vec<String>,
-    pub(crate) exclude_exts: Vec<String>,
+    // 多模式排除规则与标签输入框
+    pub(crate) excludes: ExcludeRules,
     pub(crate) new_exclude_dir_input: Entity<InputState>,
     pub(crate) new_exclude_ext_input: Entity<InputState>,
-    // 底部提示与订阅句柄
+    pub(crate) new_exclude_glob_input: Entity<InputState>,
+    // 底部状态提示与订阅句柄
     status_msg: Option<SharedString>,
     status_is_error: bool,
     _subscriptions: Vec<Subscription>,
@@ -101,19 +105,14 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let cfg = engine.config_snapshot();
-        let ev_path = cfg.search.everything_exe_path.clone();
-
-        let everything_path_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .placeholder("留空自动探测，或点右侧“浏览”选择 Everything.exe");
-            state.set_value(ev_path, window, cx);
-            state
-        });
         let new_exclude_dir_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入目录关键词后按回车添加（如 node_modules）")
+            InputState::new(window, cx).placeholder("输入目录名后回车添加（如 node_modules）")
         });
         let new_exclude_ext_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入后缀名后按回车添加（如 tmp、bak）")
+            InputState::new(window, cx).placeholder("输入后缀后回车添加（如 tmp、bak）")
+        });
+        let new_exclude_glob_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入通配符后回车添加（如 ~$*、*.min.js）")
         });
 
         let dir_sub = cx.subscribe_in(&new_exclude_dir_input, window, |this, _, ev, window, cx| {
@@ -126,6 +125,11 @@ impl SettingsView {
                 this.add_exclude_ext_from_input(window, cx);
             }
         });
+        let glob_sub = cx.subscribe_in(&new_exclude_glob_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.add_exclude_glob_from_input(window, cx);
+            }
+        });
 
         // 窗口失焦时自动结束底层快捷键录制，杜绝键盘捕获状态残留
         let active_sub = cx.observe_window_activation(window, |this, window, cx| {
@@ -134,7 +138,6 @@ impl SettingsView {
             }
         });
 
-        // 拦截关闭按钮改为隐藏复用，并确保先退出录制态恢复全局热键
         let sys_for_close = sys_handle.clone();
         window.on_window_should_close(cx, move |window, _| {
             sys_for_close.end_hotkey_recording();
@@ -145,6 +148,7 @@ impl SettingsView {
         });
 
         let backend_status = engine.backend_status();
+        let detected_drives = detect_logical_drives();
         Self {
             engine,
             sys_handle,
@@ -152,27 +156,26 @@ impl SettingsView {
             quick_limit: cfg.search.quick_limit.clamp(1, 50),
             silent_tray_start: cfg.general.silent_tray_start,
             enable_pinyin: cfg.search.enable_pinyin,
+            disabled_actions: cfg.search.disabled_context_actions,
             recorded_hotkey: cfg.hotkeys.quick_bar,
             recording: false,
             recorder_hint: None,
             hotkey_conflict: HotkeyConflict::None,
             hotkey_verified_clean: false,
             _record_task: None,
-            backend_mode: cfg.search.file_search_backend,
+            detected_drives,
+            index_scope: cfg.search.index_scope,
             backend_status,
-            everything_path_input,
-            index_dirs: cfg.search.index_dirs,
-            exclude_dirs: cfg.search.exclude_dirs,
-            exclude_exts: cfg.search.exclude_extensions,
+            excludes: cfg.search.excludes,
             new_exclude_dir_input,
             new_exclude_ext_input,
+            new_exclude_glob_input,
             status_msg: None,
             status_is_error: false,
-            _subscriptions: vec![dir_sub, ext_sub, active_sub],
+            _subscriptions: vec![dir_sub, ext_sub, glob_sub, active_sub],
         }
     }
 
-    /// 进入底层钩子录制模式：暂停自身热键、阻止触发系统/第三方快捷键并异步接收冲突探测结果
     pub(crate) fn start_recording(&mut self, cx: &mut Context<Self>) {
         if self.recording {
             self.cancel_recording(cx);
@@ -227,7 +230,6 @@ impl SettingsView {
 }
 
 impl SettingsView {
-    /// 应用录制或预设的快捷键，并根据探测结果展示冲突告警或可用提示
     fn apply_candidate_hotkey(
         &mut self,
         spec: String,
@@ -248,7 +250,6 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// 点击快捷预设快捷键按钮，后台精准探测冲突后再应用
     pub(crate) fn select_preset_hotkey(&mut self, spec: &'static str, cx: &mut Context<Self>) {
         self.cancel_recording(cx);
         let sys = self.sys_handle.clone();
@@ -264,46 +265,38 @@ impl SettingsView {
         .detach();
     }
 
-    /// 弹出原生文件选择框定位 `Everything.exe`
-    pub(crate) fn browse_everything_exe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.everything_path_input.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async { platform_win::pick_exe_file_dialog("选择 Everything.exe") })
-                .await;
-            if let Some(path) = picked {
-                let text = path.display().to_string();
-                let _ = cx.update(|window, cx| {
-                    input.update(cx, |state, cx| state.set_value(text, window, cx));
-                });
-                let _ = this.update(cx, |view, cx| {
-                    view.status_is_error = false;
-                    view.status_msg = Some("已选择 Everything.exe 路径，请点击“保存设置”".into());
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// 自动探测本机 `Everything.exe` 安装位置并回填输入框
-    pub(crate) fn auto_detect_everything(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(found) = platform_win::detect_everything_exe("") {
-            let text = found.display().to_string();
-            self.everything_path_input
-                .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
-            self.status_is_error = false;
-            self.status_msg = Some(format!("已自动探测到：{text}").into());
+    pub(crate) fn toggle_context_action(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.disabled_actions.iter().position(|d| d == id) {
+            self.disabled_actions.remove(pos);
         } else {
-            self.status_is_error = true;
-            self.status_msg = Some("未在常见目录找到 Everything.exe，请点击“浏览”手动指定".into());
+            self.disabled_actions.push(id.to_string());
         }
         cx.notify();
     }
 
-    /// 弹出原生文件夹选择框新增自定义扫描目录
-    pub(crate) fn browse_add_index_dir(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_drive(&mut self, drive: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .index_scope
+            .indexed_drives
+            .iter()
+            .position(|d| d.eq_ignore_ascii_case(drive))
+        {
+            self.index_scope.indexed_drives.remove(pos);
+        } else {
+            self.index_scope.indexed_drives.push(drive.to_ascii_uppercase());
+            self.index_scope.indexed_drives.sort();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn redetect_drives(&mut self, cx: &mut Context<Self>) {
+        self.detected_drives = detect_logical_drives();
+        self.status_is_error = false;
+        self.status_msg = Some(format!("已检测到 {} 个本地逻辑磁盘", self.detected_drives.len()).into());
+        cx.notify();
+    }
+
+    pub(crate) fn browse_add_custom_dir(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
@@ -312,10 +305,29 @@ impl SettingsView {
             if let Some(path) = picked {
                 let dir_str = path.display().to_string();
                 let _ = this.update(cx, |view, cx| {
-                    if !view.index_dirs.iter().any(|d| d.eq_ignore_ascii_case(&dir_str)) {
-                        view.index_dirs.push(dir_str);
+                    if !view.index_scope.custom_dirs.iter().any(|d| d.eq_ignore_ascii_case(&dir_str)) {
+                        view.index_scope.custom_dirs.push(dir_str);
                         view.status_is_error = false;
-                        view.status_msg = Some("已添加扫描目录，点击“保存设置”后触发重建".into());
+                        view.status_msg = Some("已添加自定义扫描目录，点击“保存设置”后重建生效".into());
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn browse_add_exclude_path(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async { platform_win::pick_folder_dialog("选择要精确排除的目录") })
+                .await;
+            if let Some(path) = picked {
+                let dir_str = path.display().to_string();
+                let _ = this.update(cx, |view, cx| {
+                    if !view.excludes.paths.iter().any(|d| d.eq_ignore_ascii_case(&dir_str)) {
+                        view.excludes.paths.push(dir_str);
                         cx.notify();
                     }
                 });
@@ -326,40 +338,44 @@ impl SettingsView {
 
     pub(crate) fn add_exclude_dir_tag(&mut self, raw: &str, cx: &mut Context<Self>) {
         let tag = raw.trim().to_string();
-        if !tag.is_empty() && !self.exclude_dirs.iter().any(|d| d.eq_ignore_ascii_case(&tag)) {
-            self.exclude_dirs.push(tag);
+        if !tag.is_empty() && !self.excludes.dir_names.iter().any(|d| d.eq_ignore_ascii_case(&tag)) {
+            self.excludes.dir_names.push(tag);
             cx.notify();
         }
     }
 
-    pub(crate) fn add_exclude_dir_from_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn add_exclude_dir_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let val = self.new_exclude_dir_input.read(cx).value().to_string();
         self.add_exclude_dir_tag(&val, cx);
-        self.new_exclude_dir_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_exclude_dir_input.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
     pub(crate) fn add_exclude_ext_tag(&mut self, raw: &str, cx: &mut Context<Self>) {
         let tag = raw.trim().trim_start_matches('.').to_ascii_lowercase();
-        if !tag.is_empty() && !self.exclude_exts.iter().any(|e| e == &tag) {
-            self.exclude_exts.push(tag);
+        if !tag.is_empty() && !self.excludes.extensions.iter().any(|e| e == &tag) {
+            self.excludes.extensions.push(tag);
             cx.notify();
         }
     }
 
-    pub(crate) fn add_exclude_ext_from_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn add_exclude_ext_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let val = self.new_exclude_ext_input.read(cx).value().to_string();
         self.add_exclude_ext_tag(&val, cx);
-        self.new_exclude_ext_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_exclude_ext_input.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    pub(crate) fn add_exclude_glob_tag(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let tag = raw.trim().to_string();
+        if !tag.is_empty() && !self.excludes.glob_patterns.iter().any(|g| g.eq_ignore_ascii_case(&tag)) {
+            self.excludes.glob_patterns.push(tag);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn add_exclude_glob_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let val = self.new_exclude_glob_input.read(cx).value().to_string();
+        self.add_exclude_glob_tag(&val, cx);
+        self.new_exclude_glob_input.update(cx, |s, cx| s.set_value("", window, cx));
     }
 }
 
@@ -373,7 +389,6 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        // 阻止直接保存已探测出系统/第三方冲突的快捷键，引导用户更换
         if let Some(conflict_msg) = self.hotkey_conflict.message(&self.recorded_hotkey) {
             self.status_is_error = true;
             self.status_msg = Some(format!("无法保存：{conflict_msg}").into());
@@ -384,13 +399,10 @@ impl SettingsView {
         let mut next = self.engine.config_snapshot();
         next.general.silent_tray_start = self.silent_tray_start;
         next.search.enable_pinyin = self.enable_pinyin;
-        next.search.file_search_backend = self.backend_mode;
-        next.search.everything_exe_path =
-            self.everything_path_input.read(cx).value().trim().to_string();
         next.search.quick_limit = self.quick_limit.clamp(1, 50);
-        next.search.index_dirs = self.index_dirs.clone();
-        next.search.exclude_dirs = self.exclude_dirs.clone();
-        next.search.exclude_extensions = self.exclude_exts.clone();
+        next.search.index_scope = self.index_scope.clone();
+        next.search.excludes = self.excludes.clone();
+        next.search.disabled_context_actions = self.disabled_actions.clone();
         next.hotkeys.quick_bar = self.recorded_hotkey.clone();
 
         if let Err(err) = self.engine.update_config(next) {
@@ -406,7 +418,7 @@ impl SettingsView {
         } else {
             self.status_is_error = false;
             self.status_msg = Some(
-                format!("设置已保存（快捷键 {} 与各项配置已生效）", self.recorded_hotkey).into(),
+                format!("设置已保存（快捷键 {}、盘符与排除规则已生效）", self.recorded_hotkey).into(),
             );
         }
         cx.notify();
@@ -469,7 +481,7 @@ impl SettingsView {
 }
 
 impl SettingsView {
-    /// 渲染左侧导航侧边栏（带品牌头、分页高亮指示条与运行模式徽标）
+    /// 渲染左侧四分页导航侧边栏
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode_badge = if self.engine.paths().is_portable { "便携模式" } else { "标准模式" };
         let active_tab = self.active_tab;
@@ -527,31 +539,15 @@ impl SettingsView {
                                 if this.active_tab != tab {
                                     this.cancel_recording(cx);
                                     this.active_tab = tab;
-                                    if tab == SettingsTab::SearchEngine {
+                                    if tab == SettingsTab::IndexScope {
                                         this.refresh_index_stats(cx);
                                     }
                                     cx.notify();
                                 }
                             }))
-                            .child(
-                                div()
-                                    .w(px(3.))
-                                    .h(px(16.))
-                                    .rounded_full()
-                                    .bg(if active { cx.theme().primary } else { cx.theme().transparent }),
-                            )
-                            .child(Icon::new(tab.icon()).size(px(15.)).text_color(if active {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().muted_foreground
-                            }))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(if active { cx.theme().foreground } else { cx.theme().muted_foreground })
-                                    .child(tab.label()),
-                            )
+                            .child(div().w(px(3.)).h(px(16.)).rounded_full().bg(if active { cx.theme().primary } else { cx.theme().transparent }))
+                            .child(Icon::new(tab.icon()).size(px(15.)).text_color(if active { cx.theme().primary } else { cx.theme().muted_foreground }))
+                            .child(div().text_sm().font_medium().text_color(if active { cx.theme().foreground } else { cx.theme().muted_foreground }).child(tab.label()))
                     })),
             )
             .child(
@@ -574,8 +570,8 @@ impl Render for SettingsView {
         let tab = self.active_tab;
         let page_content = match tab {
             SettingsTab::General => render_general_page(self, cx),
-            SettingsTab::SearchEngine => render_engine_page(self, cx),
-            SettingsTab::IndexRules => render_rules_page(self, cx),
+            SettingsTab::IndexScope => render_index_scope_page(self, cx),
+            SettingsTab::ExcludeRules => render_rules_page(self, cx),
             SettingsTab::Storage => render_storage_page(self, cx),
         };
         let status_color: Hsla = if self.status_is_error {

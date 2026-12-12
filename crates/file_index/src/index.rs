@@ -2,7 +2,10 @@
 //!
 //! 绝不在内存中保存完整路径；仅对包含汉字的文件名构建拼音槽，纯英文文件零额外内存开销。
 
-use launcher_protocol::{FileHit, IndexStats, SearchRequest, SearchResponse, SearchScope};
+use crate::rules::{CompiledExcludeRules, shallow_path_bonus};
+use launcher_protocol::{
+    ExcludeRules, FileHit, IndexStats, SearchRequest, SearchResponse, SearchScope, SortMode,
+};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use pinyin::ToPinyin;
@@ -286,6 +289,7 @@ struct QueryCacheKey {
     query: String,
     extensions: Vec<String>,
     dirs_only: bool,
+    sort_mode: SortMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,8 +326,7 @@ pub struct MultiVolumeIndex {
     volumes: Vec<VolumeIndex>,
     ready: bool,
     used_ntfs: bool,
-    exclude_paths: Vec<String>,
-    exclude_exts: Vec<String>,
+    exclude_rules: CompiledExcludeRules,
     last_cache: Mutex<Option<LastQueryCache>>,
 }
 
@@ -338,11 +341,22 @@ impl MultiVolumeIndex {
         *self.last_cache.lock().unwrap() = None;
     }
 
+    /// 彻底清空内存索引与分页缓存并归还 Vec 容量（配合工作集裁剪立即压降内存）
+    pub fn clear_and_shrink(&mut self) {
+        self.volumes.clear();
+        self.volumes.shrink_to_fit();
+        self.ready = false;
+        self.used_ntfs = false;
+        *self.last_cache.lock().unwrap() = None;
+    }
+
     pub fn upsert_volume(&mut self, mut vol: VolumeIndex, used_ntfs: bool) {
         vol.rebuild_flat_cache();
-        if let Some(slot) = self.volumes.iter_mut().find(|v| {
-            !v.root_prefix.is_empty() && v.root_prefix.eq_ignore_ascii_case(&vol.root_prefix)
-        }) {
+        if let Some(slot) = self
+            .volumes
+            .iter_mut()
+            .find(|v| v.root_prefix.eq_ignore_ascii_case(&vol.root_prefix))
+        {
             *slot = vol;
         } else {
             self.volumes.push(vol);
@@ -352,8 +366,20 @@ impl MultiVolumeIndex {
         *self.last_cache.lock().unwrap() = None;
     }
 
-    pub fn snapshot_volumes(&self) -> Vec<VolumeIndex> {
-        self.volumes.clone()
+    /// 仅保留有效卷前缀，用户取消勾选某盘符后立刻释放该盘内存
+    pub fn retain_volumes(&mut self, valid_prefixes: &[String]) {
+        self.volumes.retain(|v| {
+            valid_prefixes
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&v.root_prefix))
+        });
+        self.volumes.shrink_to_fit();
+        *self.last_cache.lock().unwrap() = None;
+    }
+
+    /// 直接流式写入磁盘快照，不克隆任何内存索引（消除写快照时的 100MB 内存尖峰）
+    pub fn save_to_snapshot(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        crate::snapshot::save_snapshot(path, &self.volumes, self.used_ntfs)
     }
 
     pub fn volume_mut(&mut self, idx: usize) -> Option<&mut VolumeIndex> {
@@ -361,13 +387,13 @@ impl MultiVolumeIndex {
         self.volumes.get_mut(idx)
     }
 
-    pub fn update_excludes(&mut self, paths: Vec<String>, extensions: Vec<String>) {
-        self.exclude_paths = paths.into_iter().map(|s| s.to_ascii_lowercase()).collect();
-        self.exclude_exts = extensions
-            .into_iter()
-            .map(|s| s.trim_start_matches('.').to_ascii_lowercase())
-            .collect();
+    pub fn update_excludes(&mut self, rules: &ExcludeRules) {
+        self.exclude_rules = CompiledExcludeRules::compile(rules);
         *self.last_cache.lock().unwrap() = None;
+    }
+
+    pub fn compiled_excludes(&self) -> CompiledExcludeRules {
+        self.exclude_rules.clone()
     }
 
     pub fn stats(&self) -> IndexStats {
@@ -389,14 +415,15 @@ impl MultiVolumeIndex {
             query: parsed.text.clone(),
             extensions: parsed.extensions.clone(),
             dirs_only: parsed.dirs_only,
+            sort_mode: req.scope.sort_mode,
         };
 
         {
             let guard = self.last_cache.lock().unwrap();
-            if let Some(cache) = guard.as_ref() {
-                if cache.key == cache_key {
-                    return self.materialize_page(req.req_id, cache, req.offset, req.limit);
-                }
+            if let Some(cache) = guard.as_ref()
+                && cache.key == cache_key
+            {
+                return self.materialize_page(req.req_id, cache, req.offset, req.limit);
             }
         }
 
@@ -417,7 +444,7 @@ impl MultiVolumeIndex {
                 .map(|(vol_idx, vol)| {
                     let parsed_ref = &parsed;
                     let probe_ref = &ascii_probe;
-                    let exclude_exts = &self.exclude_exts;
+                    let exclude_rules = &self.exclude_rules;
                     scope.spawn(move || {
                         let mut matcher = Matcher::new(Config::DEFAULT);
                         let pattern = (!parsed_ref.text.is_empty()).then(|| {
@@ -439,8 +466,7 @@ impl MultiVolumeIndex {
                             }
                             let lower_bytes = vol.lower_name_of(entry);
                             if lower_bytes.is_empty()
-                                || (!exclude_exts.is_empty()
-                                    && matches_any_ext_bytes(lower_bytes, exclude_exts))
+                                || exclude_rules.should_exclude_name_bytes(lower_bytes)
                             {
                                 continue;
                             }
@@ -500,11 +526,11 @@ impl MultiVolumeIndex {
                             };
                             if local_heap.len() < MAX_CACHED_HITS {
                                 local_heap.push(Reverse(candidate));
-                            } else if let Some(min_top) = local_heap.peek() {
-                                if candidate.score > min_top.0.score {
-                                    local_heap.pop();
-                                    local_heap.push(Reverse(candidate));
-                                }
+                            } else if let Some(min_top) = local_heap.peek()
+                                && candidate.score > min_top.0.score
+                            {
+                                local_heap.pop();
+                                local_heap.push(Reverse(candidate));
                             }
                         }
 
@@ -530,17 +556,42 @@ impl MultiVolumeIndex {
             for candidate in vol_hits {
                 if merged.len() < MAX_CACHED_HITS {
                     merged.push(Reverse(candidate));
-                } else if let Some(min_top) = merged.peek() {
-                    if candidate.score > min_top.0.score {
-                        merged.pop();
-                        merged.push(Reverse(candidate));
-                    }
+                } else if let Some(min_top) = merged.peek()
+                    && candidate.score > min_top.0.score
+                {
+                    merged.pop();
+                    merged.push(Reverse(candidate));
                 }
             }
         }
 
         let mut hits: Vec<HitRef> = merged.into_iter().map(|Reverse(h)| h).collect();
-        hits.sort_by(|a, b| b.cmp(a));
+        // 对 Top-K 候选叠加浅路径/用户目录加权，并按指定排序模式统一定序（仅处理 <=2048 条，耗时 <0.3ms）
+        let mut enriched: Vec<(HitRef, String, String, usize)> = hits
+            .drain(..)
+            .filter_map(|mut h| {
+                let vol = self.volumes.get(h.vol_idx)?;
+                let &node = vol.nodes.get(&h.frn)?;
+                let full_path = vol.resolve_full_path(h.frn)?;
+                if self.exclude_rules.should_exclude_full_path(&full_path) {
+                    return None;
+                }
+                h.score += shallow_path_bonus(&full_path);
+                let depth = full_path.bytes().filter(|&b| b == b'\\' || b == b'/').count();
+                let name_lower = vol.name_of(node).to_ascii_lowercase();
+                Some((h, name_lower, full_path, depth))
+            })
+            .collect();
+
+        match req.scope.sort_mode {
+            SortMode::Relevance => enriched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))),
+            SortMode::NameAsc => enriched.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))),
+            SortMode::PathShallow => {
+                enriched.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| b.0.cmp(&a.0)).then_with(|| a.2.cmp(&b.2)))
+            }
+        }
+        let hits: Vec<HitRef> = enriched.into_iter().map(|(h, _, _, _)| h).collect();
+
         let cache = LastQueryCache {
             key: cache_key,
             total_hits,
@@ -562,20 +613,16 @@ impl MultiVolumeIndex {
     ) -> SearchResponse {
         let mut items = Vec::with_capacity(limit.min(cache.hits.len().saturating_sub(offset)));
         for hit in cache.hits.iter().skip(offset).take(limit) {
-            if let Some(vol) = self.volumes.get(hit.vol_idx) {
-                if let Some(&node) = vol.nodes.get(&hit.frn) {
-                    if let Some(full_path) = vol.resolve_full_path(hit.frn) {
-                        if self.is_excluded_path(&full_path) {
-                            continue;
-                        }
-                        items.push(FileHit {
-                            name: vol.name_of(node).to_string(),
-                            full_path,
-                            is_dir: node.is_dir(),
-                            score: hit.score,
-                        });
-                    }
-                }
+            if let Some(vol) = self.volumes.get(hit.vol_idx)
+                && let Some(&node) = vol.nodes.get(&hit.frn)
+                && let Some(full_path) = vol.resolve_full_path(hit.frn)
+            {
+                items.push(FileHit {
+                    name: vol.name_of(node).to_string(),
+                    full_path,
+                    is_dir: node.is_dir(),
+                    score: hit.score,
+                });
             }
         }
         let has_more = offset.saturating_add(limit) < cache.hits.len();
@@ -585,14 +632,6 @@ impl MultiVolumeIndex {
             items,
             has_more,
         }
-    }
-
-    fn is_excluded_path(&self, full_path: &str) -> bool {
-        if self.exclude_paths.is_empty() {
-            return false;
-        }
-        let lower = full_path.to_ascii_lowercase();
-        self.exclude_paths.iter().any(|p| lower.contains(p))
     }
 }
 

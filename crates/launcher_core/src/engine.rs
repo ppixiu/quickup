@@ -1,25 +1,27 @@
 //! 聚合检索调度器与动作执行引擎（`LauncherEngine`）
 
+use crate::actions::{
+    ActionContext, ActionOutcome, ContextAction, ContextActionDef, ContextActionRegistry,
+};
 use crate::app_provider::AppSearchProvider;
-use crate::config::{AppConfig, AppPaths, FileSearchBackendMode};
+use crate::config::{AppConfig, AppPaths};
 use crate::ipc_client::IndexServiceClient;
 use crate::storage::Storage;
 use crate::{ItemKind, SearchAction, SearchItem, SearchProvider};
 use anyhow::Result;
-use file_index::{MultiVolumeIndex, load_snapshot, save_snapshot, scan_normal_drives_streaming};
-use launcher_protocol::{FileHit, IndexStats, SearchRequest, SearchResponse, SearchScope};
-use platform_win::EverythingStatus;
+use file_index::{
+    CompiledExcludeRules, MultiVolumeIndex, load_snapshot, scan_normal_drives_streaming,
+};
+use launcher_protocol::{IndexStats, SearchRequest, SearchResponse, SearchScope};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// 双文件搜索后端综合健康状态（供设置页与大窗口展示）
+/// 自研文件索引后端实时健康状态（供设置页与大窗口展示）
 #[derive(Debug, Clone)]
 pub struct FileBackendStatus {
-    pub mode: FileSearchBackendMode,
     pub active_name: &'static str,
-    pub everything: EverythingStatus,
     pub service_builtin: Option<IndexStats>,
     pub local_builtin: Option<IndexStats>,
 }
@@ -68,9 +70,8 @@ impl SearchProvider for BuiltinCommandProvider {
     }
 }
 
-/// 全盘文件检索提供者（支持 Everything → 独立提权服务 → 进程内快照索引三级无感路由）
+/// 自研全盘文件检索提供者（独立提权 NTFS 服务在线时优先直连并释放本地内存，否则零 IPC 直查进程内索引）
 struct FileSearchProvider {
-    config: Arc<RwLock<AppConfig>>,
     client: Arc<IndexServiceClient>,
     local_index: Arc<RwLock<MultiVolumeIndex>>,
     next_req_id: Arc<AtomicU64>,
@@ -85,14 +86,7 @@ impl SearchProvider for FileSearchProvider {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let mode = self
-            .config
-            .read()
-            .expect("配置读锁异常")
-            .search
-            .file_search_backend;
         let resp = match query_files_routed(
-            mode,
             &self.client,
             &self.local_index,
             &self.next_req_id,
@@ -113,7 +107,6 @@ impl SearchProvider for FileSearchProvider {
             .map(|hit| {
                 let path = PathBuf::from(&hit.full_path);
                 let id = format!("file:{}", hit.full_path.to_ascii_lowercase());
-                // 将不同后端（Everything 30~90 / 内置索引 0~1200）的分值归一化到统一区间，防止海量磁盘文件盖过已安装应用
                 let normalized = normalize_file_score(hit.score, &path);
                 SearchItem {
                     id,
@@ -133,10 +126,8 @@ impl SearchProvider for FileSearchProvider {
     }
 }
 
-/// 统一文件检索路由：Auto 模式下优先 Everything → 在线独立服务 → 进程内零 IPC 快照索引
-#[allow(clippy::too_many_arguments)]
+/// 统一自研文件检索路由：独立提权服务在线即直连（并立即清理进程内缓存），否则零 IPC 查进程内快照索引
 fn query_files_routed(
-    mode: FileSearchBackendMode,
     client: &IndexServiceClient,
     local_index: &Arc<RwLock<MultiVolumeIndex>>,
     next_req_id: &AtomicU64,
@@ -146,50 +137,6 @@ fn query_files_routed(
     scope: SearchScope,
 ) -> Result<SearchResponse> {
     let req_id = next_req_id.fetch_add(1, Ordering::Relaxed);
-    let try_everything = matches!(
-        mode,
-        FileSearchBackendMode::Auto | FileSearchBackendMode::EverythingOnly
-    );
-
-    if try_everything {
-        let ev_status = platform_win::query_everything_status();
-        if ev_status.running && ev_status.db_loaded {
-            match platform_win::query_everything(
-                query,
-                offset,
-                limit,
-                scope.dirs_only,
-                &scope.extensions,
-            ) {
-                Ok(ev) => {
-                    let items = ev
-                        .items
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, h)| FileHit {
-                            name: h.name,
-                            full_path: h.full_path,
-                            is_dir: h.is_dir,
-                            score: 90 - (i.min(60) as i64),
-                        })
-                        .collect();
-                    return Ok(SearchResponse {
-                        req_id,
-                        total_hits: ev.total_hits,
-                        items,
-                        has_more: ev.has_more,
-                    });
-                }
-                Err(err) if mode == FileSearchBackendMode::EverythingOnly => return Err(err),
-                Err(err) => {
-                    tracing::debug!(error = %err, "Everything IPC 查询失败，自动回落至内置索引");
-                }
-            }
-        } else if mode == FileSearchBackendMode::EverythingOnly {
-            anyhow::bail!("本机 Everything 未运行或数据库尚未就绪");
-        }
-    }
-
     let req = SearchRequest {
         req_id,
         query: query.to_string(),
@@ -198,8 +145,12 @@ fn query_files_routed(
         scope,
     };
 
-    // 若独立提权服务在线则优先直连（享受 NTFS USN 实时同步）；否则零 IPC 直查进程内索引
     if let Ok(resp) = client.search(req.clone()) {
+        // 一旦独立服务接管，立刻清空进程内冗余缓存并裁剪工作集内存
+        if local_index.read().expect("进程内索引读锁异常").stats().total_entries > 0 {
+            local_index.write().expect("进程内索引写锁异常").clear_and_shrink();
+            platform_win::trim_process_working_set();
+        }
         return Ok(resp);
     }
 
@@ -207,7 +158,7 @@ fn query_files_routed(
     if guard.stats().total_entries > 0 {
         return Ok(guard.search(&req));
     }
-    anyhow::bail!("本地文件索引正在初始化，请稍候 1~2 秒")
+    anyhow::bail!("自研文件索引正在初始化，请稍候 1~2 秒")
 }
 
 /// QuickUp 核心协调引擎，供 `launcher_app` 各窗口共享调用
@@ -221,6 +172,7 @@ pub struct LauncherEngine {
     local_rebuild_tx: std::sync::mpsc::Sender<()>,
     next_req_id: Arc<AtomicU64>,
     providers: Vec<Arc<dyn SearchProvider>>,
+    context_registry: ContextActionRegistry,
 }
 
 impl LauncherEngine {
@@ -235,15 +187,9 @@ impl LauncherEngine {
         let next_req_id = Arc::new(AtomicU64::new(1));
         {
             let mut guard = local_index.write().expect("进程内索引写锁异常");
-            guard.update_excludes(
-                config_val.search.exclude_dirs.clone(),
-                config_val.search.exclude_extensions.clone(),
-            );
+            guard.update_excludes(&config_val.search.excludes);
         }
-        let _ = index_client.update_excludes(
-            config_val.search.exclude_dirs.clone(),
-            config_val.search.exclude_extensions.clone(),
-        );
+        let _ = index_client.update_excludes(config_val.search.excludes.clone());
         let config = Arc::new(RwLock::new(config_val));
 
         let (local_rebuild_tx, local_rebuild_rx) = std::sync::mpsc::channel();
@@ -258,7 +204,6 @@ impl LauncherEngine {
         let providers: Vec<Arc<dyn SearchProvider>> = vec![
             app_provider.clone(),
             Arc::new(FileSearchProvider {
-                config: config.clone(),
                 client: index_client.clone(),
                 local_index: local_index.clone(),
                 next_req_id: next_req_id.clone(),
@@ -276,6 +221,7 @@ impl LauncherEngine {
             local_rebuild_tx,
             next_req_id,
             providers,
+            context_registry: ContextActionRegistry::default(),
         })
     }
 
@@ -287,21 +233,36 @@ impl LauncherEngine {
         self.config.read().expect("配置读锁异常").clone()
     }
 
-    /// 原子保存新配置，更新内存快照并同步更新进程内与外部索引规则
+    /// 获取全部可配置右键菜单动作定义（供设置页展示勾选开关）
+    pub fn all_context_action_defs(&self) -> Vec<ContextActionDef> {
+        self.context_registry.all_definitions()
+    }
+
+    /// 按目标上下文与用户禁用配置生成右键菜单项列表
+    pub fn context_actions_for(&self, ctx: &ActionContext) -> Vec<ContextAction> {
+        let disabled = self.config_snapshot().search.disabled_context_actions;
+        self.context_registry.actions_for(ctx, &disabled)
+    }
+
+    /// 执行解耦式右键上下文动作
+    pub fn execute_context_action(
+        &self,
+        action_id: &str,
+        ctx: &ActionContext,
+    ) -> Result<ActionOutcome> {
+        self.context_registry.execute(action_id, ctx)
+    }
+
+    /// 原子保存新配置，更新内存快照并同步更新进程内与独立索引服务的范围与排除规则
     pub fn update_config(&self, next: AppConfig) -> Result<()> {
         next.save_atomic(&self.paths.config_file())?;
         {
             let mut guard = self.local_index.write().expect("进程内索引写锁异常");
-            guard.update_excludes(
-                next.search.exclude_dirs.clone(),
-                next.search.exclude_extensions.clone(),
-            );
+            guard.update_excludes(&next.search.excludes);
         }
-        let _ = self.index_client.rebuild_index(
-            next.search.index_dirs.clone(),
-            next.search.exclude_dirs.clone(),
-            next.search.exclude_extensions.clone(),
-        );
+        let _ = self
+            .index_client
+            .rebuild_index(next.search.index_scope.clone(), next.search.excludes.clone());
         *self.config.write().expect("配置写锁异常") = next;
         let _ = self.local_rebuild_tx.send(());
         Ok(())
@@ -312,11 +273,7 @@ impl LauncherEngine {
         let cfg = self.config_snapshot();
         if self
             .index_client
-            .rebuild_index(
-                cfg.search.index_dirs,
-                cfg.search.exclude_dirs,
-                cfg.search.exclude_extensions,
-            )
+            .rebuild_index(cfg.search.index_scope, cfg.search.excludes)
             .is_ok()
         {
             return Ok(());
@@ -325,7 +282,7 @@ impl LauncherEngine {
         Ok(())
     }
 
-    /// 专供大结果窗口调用的分页文件检索接口（自动路由 Everything / 提权服务 / 进程内索引）
+    /// 专供大结果窗口调用的分页文件检索接口（自研独立服务 / 进程内索引同源路由）
     pub fn search_files_paged(
         &self,
         query: &str,
@@ -333,9 +290,7 @@ impl LauncherEngine {
         limit: usize,
         scope: SearchScope,
     ) -> Result<SearchResponse> {
-        let mode = self.config_snapshot().search.file_search_backend;
         query_files_routed(
-            mode,
             &self.index_client,
             &self.local_index,
             &self.next_req_id,
@@ -346,69 +301,48 @@ impl LauncherEngine {
         )
     }
 
-    /// 汇总 Everything、独立提权服务与进程内索引实时状态
+    /// 专供大结果窗口「应用」分类调用的本机应用检索（复用快搜同源拼音与 Frecency 权重）
+    pub fn search_apps_only(&self, query: &str, limit: usize) -> Result<Vec<SearchItem>> {
+        let frecency = self.storage.load_frecency_scores(query).unwrap_or_default();
+        let mut items = self.app_provider.search(query, limit)?;
+        for item in &mut items {
+            if let Some(bonus) = frecency.get(&item.id) {
+                item.score += *bonus;
+            }
+        }
+        items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    /// 汇总自研独立服务与进程内索引实时健康状态
     pub fn backend_status(&self) -> FileBackendStatus {
-        let mode = self.config_snapshot().search.file_search_backend;
-        let everything = platform_win::query_everything_status();
         let service_builtin = self.index_client.get_stats().ok();
         let local_stats = self.local_index.read().expect("进程内索引读锁异常").stats();
         let local_builtin = (local_stats.total_entries > 0).then_some(local_stats);
-        let active_name = match mode {
-            FileSearchBackendMode::Auto => {
-                if everything.running && everything.db_loaded {
-                    "Everything"
-                } else if service_builtin.is_some() {
-                    "独立提权索引服务"
-                } else if local_builtin.is_some() {
-                    "进程内全盘索引"
-                } else {
-                    "索引初始化中..."
-                }
-            }
-            FileSearchBackendMode::EverythingOnly => {
-                if everything.running && everything.db_loaded {
-                    "Everything"
-                } else {
-                    "Everything 未运行"
-                }
-            }
-            FileSearchBackendMode::BuiltinOnly => {
-                if service_builtin.is_some() {
-                    "独立提权索引服务"
-                } else if local_builtin.is_some() {
-                    "进程内全盘索引"
-                } else {
-                    "内置索引初始化中..."
-                }
-            }
+        let active_name = if let Some(s) = &service_builtin {
+            if s.used_ntfs { "独立 NTFS 实时服务" } else { "独立索引服务" }
+        } else if local_builtin.is_some() {
+            "进程内自研索引"
+        } else {
+            "索引初始化中..."
         };
         FileBackendStatus {
-            mode,
             active_name,
-            everything,
             service_builtin,
             local_builtin,
         }
     }
 
-    /// 尝试静默拉起本机 `Everything.exe`（后台托盘运行）
-    pub fn try_launch_everything(&self) -> Result<()> {
-        let configured = self.config_snapshot().search.everything_exe_path;
-        let exe = platform_win::detect_everything_exe(&configured)
-            .ok_or_else(|| anyhow::anyhow!("未自动找到 Everything.exe，请在设置中填写路径或先安装 Everything"))?;
-        std::process::Command::new(exe).arg("-startup").spawn()?;
-        Ok(())
-    }
-
-    /// 查找同目录下的 `index_service.exe`
+    /// 查找同目录下的 `quickup_index_service.exe`
     fn resolve_index_service_exe() -> Result<PathBuf> {
         let exe = std::env::current_exe()?
             .parent()
-            .map(|p| p.join("index_service.exe"))
-            .unwrap_or_else(|| PathBuf::from("index_service.exe"));
+            .map(|p| p.join("quickup_index_service.exe"))
+            .unwrap_or_else(|| PathBuf::from("quickup_index_service.exe"));
         anyhow::ensure!(
             exe.exists(),
-            "未找到索引服务程序: {}（请先构建 index_service）",
+            "未找到索引服务程序: {}（请先构建 quickup_index_service）",
             exe.display()
         );
         Ok(exe)
@@ -538,7 +472,7 @@ impl LauncherEngine {
     }
 }
 
-/// 进程内无感索引后台工作线程：启动秒载快照 + 后台定时刷新 + 外置引擎接管时自动释放内存
+/// 进程内无感索引后台工作线程：启动秒载快照 + 逐卷扫描防尖峰 + 独立服务上线即秒释内存与工作集
 fn spawn_local_index_worker(
     snapshot_path: PathBuf,
     config: Arc<RwLock<AppConfig>>,
@@ -550,42 +484,53 @@ fn spawn_local_index_worker(
         .name("quickup-local-index".to_string())
         .spawn(move || {
             let mut first_round = true;
+            let mut last_scan = Instant::now() - Duration::from_secs(3600);
+            let mut force_scan = true;
+
             loop {
                 let cfg = config.read().expect("配置读锁异常").clone();
-                let ev = platform_win::query_everything_status();
-                let ev_active = cfg.search.file_search_backend == FileSearchBackendMode::Auto
-                    && ev.running
-                    && ev.db_loaded;
                 let external_svc_active = client.get_stats().is_ok();
-                let need_local = cfg.search.file_search_backend != FileSearchBackendMode::EverythingOnly
-                    && !ev_active
-                    && !external_svc_active;
 
-                if !need_local {
-                    // 外置 Everything 或提权服务已接管：释放进程内索引避免双份内存占用
+                if external_svc_active {
+                    // 独立提权服务在线：立刻清空进程内缓存并裁剪工作集，让 UI 主进程稳定保持 ~20MB
                     if local_index.read().unwrap().stats().total_entries > 0 {
-                        local_index.write().unwrap().set_volumes(Vec::new(), false);
-                        tracing::info!("外置文件搜索引擎已在线，已释放进程内索引缓存");
+                        local_index.write().unwrap().clear_and_shrink();
+                        platform_win::trim_process_working_set();
+                        tracing::info!("独立索引服务已接管，已立即释放进程内索引缓存并裁剪工作集");
                     }
                 } else {
-                    if first_round && local_index.read().unwrap().stats().total_entries == 0 {
-                        if let Some((vols, used_ntfs)) = load_snapshot(&snapshot_path) {
-                            let count: usize = vols.iter().map(|v| v.nodes.len()).sum();
-                            local_index.write().unwrap().set_volumes(vols, used_ntfs);
-                            tracing::info!(entries = count, "进程内索引已从旧快照秒级恢复，开箱可搜");
-                        }
+                    if first_round
+                        && local_index.read().unwrap().stats().total_entries == 0
+                        && let Some((vols, used_ntfs)) = load_snapshot(&snapshot_path)
+                    {
+                        let count: usize = vols.iter().map(|v| v.nodes.len()).sum();
+                        local_index.write().unwrap().set_volumes(vols, used_ntfs);
+                        tracing::info!(entries = count, "进程内索引已从旧快照秒级恢复，开箱可搜");
                     }
-                    scan_normal_drives_streaming(&cfg.search.index_dirs, &local_index);
-                    let snapshot = local_index.read().unwrap().snapshot_volumes();
-                    if let Err(err) = save_snapshot(&snapshot_path, &snapshot, false) {
-                        tracing::debug!(error = %err, "进程内索引落盘快照失败");
+                    let due_refresh = last_scan.elapsed() >= Duration::from_secs(600);
+                    if force_scan || due_refresh {
+                        let compiled = CompiledExcludeRules::compile(&cfg.search.excludes);
+                        {
+                            local_index.write().unwrap().update_excludes(&cfg.search.excludes);
+                        }
+                        scan_normal_drives_streaming(&cfg.search.index_scope, &compiled, &local_index);
+                        if let Err(err) = local_index.read().unwrap().save_to_snapshot(&snapshot_path) {
+                            tracing::debug!(error = %err, "进程内索引流式落盘快照失败");
+                        }
+                        // 扫描与快照流式落盘完毕后立即归还临时工作集页，杜绝内存常驻虚高
+                        platform_win::trim_process_working_set();
+                        last_scan = Instant::now();
+                        force_scan = false;
                     }
                 }
                 first_round = false;
 
-                // 每 10 分钟静默刷新一次，或收到配置/手动重建信号立即唤醒
-                match rebuild_rx.recv_timeout(Duration::from_secs(600)) {
-                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                // 每 20 秒低开销巡检独立服务状态（10 分钟才触发一次本地重扫），或收到重建信号立即执行
+                match rebuild_rx.recv_timeout(Duration::from_secs(20)) {
+                    Ok(()) => {
+                        force_scan = true;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -694,6 +639,7 @@ mod tests {
             local_rebuild_tx: tx,
             next_req_id: Arc::new(AtomicU64::new(1)),
             providers: vec![app_provider, Arc::new(FakeFileProvider(fake_files))],
+            context_registry: ContextActionRegistry::default(),
         };
 
         let top = engine.search("weixin", Some(12)).unwrap();
@@ -732,6 +678,7 @@ mod tests {
             local_rebuild_tx: tx,
             next_req_id: Arc::new(AtomicU64::new(1)),
             providers: vec![app_provider],
+            context_registry: ContextActionRegistry::default(),
         };
 
         // 模拟连续打开靠后的第 85 个应用

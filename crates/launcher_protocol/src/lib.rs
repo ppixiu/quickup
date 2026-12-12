@@ -11,13 +11,92 @@ pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\quickup-index-v1";
 /// 单帧最大允许负载字节数（32 MiB），防止畸形帧导致内存溢出
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
-/// 检索范围过滤条件
+/// 检索结果排序策略（快搜与大窗口统一使用）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SortMode {
+    /// 综合相关度（精确/前缀/拼音 + 浅路径加权 + 目录微加权）
+    #[default]
+    Relevance,
+    /// 按名称字母顺序升序
+    NameAsc,
+    /// 按目录路径由浅到深优先
+    PathShallow,
+}
+
+impl SortMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relevance => "相关度",
+            Self::NameAsc => "按名称",
+            Self::PathShallow => "路径浅优先",
+        }
+    }
+}
+
+/// 检索范围过滤与排序条件
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchScope {
     /// 限制扩展名（不含点号，如 "rs"、"pdf"）
     pub extensions: Vec<String>,
     /// 仅匹配目录
     pub dirs_only: bool,
+    /// 排序策略
+    pub sort_mode: SortMode,
+}
+
+/// 多模式索引排除规则（支持精确路径、目录名、文件后缀、通配符及隐藏/系统开关）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExcludeRules {
+    /// 精确排除的目录路径前缀（如 `D:\Temp`）
+    pub paths: Vec<String>,
+    /// 排除的目录名称（如 `node_modules`、`.git`、`target`）
+    pub dir_names: Vec<String>,
+    /// 排除的文件后缀（不含前导点号，如 `tmp`、`log`）
+    pub extensions: Vec<String>,
+    /// 排除的文件名通配符模式（支持 `*` 和 `?`，如 `~$*`、`*.min.js`）
+    pub glob_patterns: Vec<String>,
+    /// 忽略隐藏文件与系统保护目录
+    pub ignore_hidden_and_system: bool,
+}
+
+impl Default for ExcludeRules {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            dir_names: vec![
+                "$Recycle.Bin".to_string(),
+                "System Volume Information".to_string(),
+                "node_modules".to_string(),
+                ".git".to_string(),
+            ],
+            extensions: vec!["tmp".to_string(), "log".to_string()],
+            glob_patterns: vec!["~$*".to_string()],
+            ignore_hidden_and_system: true,
+        }
+    }
+}
+
+/// 索引范围配置（默认仅索引 C 盘常规目录，可在设置页勾选扩展其他盘符与自定义目录）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexScopeSpec {
+    /// C 盘是否仅扫描常规高价值用户目录（false 时扫描 C 盘全盘）
+    pub c_drive_common_only: bool,
+    /// 已勾选启用索引的盘符列表（如 `["C:"]`、`["C:", "D:"]`）
+    pub indexed_drives: Vec<String>,
+    /// 额外添加的自定义扫描目录
+    pub custom_dirs: Vec<String>,
+}
+
+impl Default for IndexScopeSpec {
+    fn default() -> Self {
+        Self {
+            c_drive_common_only: true,
+            indexed_drives: vec!["C:".to_string()],
+            custom_dirs: Vec::new(),
+        }
+    }
 }
 
 /// 检索请求参数
@@ -73,13 +152,12 @@ pub enum IpcRequest {
     Search(SearchRequest),
     Cancel { req_id: u64 },
     GetStats,
-    /// 热更新索引排除目录与后缀规则
-    UpdateExcludes { paths: Vec<String>, extensions: Vec<String> },
-    /// 更新降级扫描目录与排除规则并触发重建
+    /// 热更新多模式索引排除规则
+    UpdateExcludes(ExcludeRules),
+    /// 更新索引范围（盘符/C盘常规目录/自定义目录）与多模式排除规则并触发重建
     RebuildIndex {
-        scan_dirs: Vec<String>,
-        exclude_paths: Vec<String>,
-        exclude_extensions: Vec<String>,
+        scope: IndexScopeSpec,
+        excludes: ExcludeRules,
     },
     /// 优雅停止当前索引服务实例（用于重启/升级替换旧进程）
     Shutdown,

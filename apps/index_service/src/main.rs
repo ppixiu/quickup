@@ -1,22 +1,32 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-//! QuickUp 独立文件索引服务入口（专职提权 NTFS USN 实时索引与 Windows Service 演进底座）
+//! QuickUp 独立文件索引服务入口（同时支持 Windows Service 常驻模式与普通独立进程模式）
 //!
-//! 复用 `file_index` 共享索引引擎，静默无黑框后台运行，日志按日轮转写入 `logs/index_service.log`。
+//! - `--service`：由 Windows 服务管理器（SCM）以 `LocalSystem` 权限拉起，开机常驻提供 NTFS USN 实时索引
+//! - 默认/开发模式：普通或 UAC 提权独立进程运行，支持 `--replace` 平滑替换旧实例
 
 mod pipe_server;
+mod win_service;
 
 use anyhow::Result;
 use directories::ProjectDirs;
-use file_index::{MultiVolumeIndex, build_volumes_streaming, load_snapshot, save_snapshot, spawn_usn_watchers};
+use file_index::{
+    CompiledExcludeRules, MultiVolumeIndex, build_volumes_streaming, load_snapshot,
+    spawn_usn_watchers,
+};
+use launcher_protocol::{ExcludeRules, IndexScopeSpec};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let logs_dir = resolve_data_root().join("logs");
+fn main() -> Result<()> {
+    let as_service = std::env::args().any(|a| a == "--service");
+    let replace = std::env::args().any(|a| a == "--replace");
+
+    let data_root = resolve_data_root(as_service);
+    let logs_dir = data_root.join("logs");
     let _ = fs::create_dir_all(&logs_dir);
     let file_appender = tracing_appender::rolling::daily(&logs_dir, "index_service.log");
     let (non_blocking, _log_guard) = tracing_appender::non_blocking(file_appender);
@@ -29,7 +39,31 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let replace = std::env::args().any(|a| a == "--replace");
+    if as_service {
+        tracing::info!(service = win_service::SERVICE_NAME, "以 Windows Service 模式启动索引服务");
+        return win_service::run_dispatcher(move |stop_rx| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("创建服务 Tokio 运行时失败");
+            if let Err(err) = rt.block_on(run_daemon(data_root, true, false, Some(stop_rx))) {
+                tracing::error!(error = %err, "Windows Service 运行异常退出");
+            }
+        });
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_daemon(data_root, false, replace, None))
+}
+
+async fn run_daemon(
+    data_root: PathBuf,
+    as_service: bool,
+    replace: bool,
+    stop_rx: Option<oneshot::Receiver<()>>,
+) -> Result<()> {
     if is_existing_instance_alive(launcher_protocol::DEFAULT_PIPE_NAME) {
         if replace {
             let _ = request_existing_shutdown(launcher_protocol::DEFAULT_PIPE_NAME);
@@ -40,7 +74,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    let snapshot_path = resolve_data_root().join("index_cache").join("volumes_v1.bin");
+    let snapshot_path = data_root.join("index_cache").join("volumes_v1.bin");
     let index = Arc::new(RwLock::new(MultiVolumeIndex::default()));
 
     if let Some((vols, used_ntfs)) = load_snapshot(&snapshot_path) {
@@ -50,16 +84,23 @@ async fn main() -> Result<()> {
     }
 
     let bg_index = index.clone();
+    let snap_for_bg = snapshot_path.clone();
     tokio::task::spawn_blocking(move || {
         let started = std::time::Instant::now();
-        let (used_ntfs, watchers) = build_volumes_streaming(&[], &bg_index);
-        let (snapshot, stats) = {
-            let guard = bg_index.read().expect("索引读锁异常");
-            (guard.snapshot_volumes(), guard.stats())
-        };
-        if let Err(err) = save_snapshot(&snapshot_path, &snapshot, used_ntfs) {
-            tracing::warn!(error = %err, "落盘索引快照失败");
+        let default_scope = IndexScopeSpec::default();
+        let default_excludes = ExcludeRules::default();
+        {
+            bg_index.write().expect("索引写锁异常").update_excludes(&default_excludes);
         }
+        let compiled = CompiledExcludeRules::compile(&default_excludes);
+        let (used_ntfs, watchers) = build_volumes_streaming(&default_scope, &compiled, &bg_index);
+        let stats = {
+            let guard = bg_index.read().expect("索引读锁异常");
+            if let Err(err) = guard.save_to_snapshot(&snap_for_bg) {
+                tracing::warn!(error = %err, "落盘索引快照失败");
+            }
+            guard.stats()
+        };
         tracing::info!(
             used_ntfs,
             volumes = stats.indexed_volumes,
@@ -72,36 +113,46 @@ async fn main() -> Result<()> {
         }
     });
 
-    pipe_server::serve_named_pipe(index).await
-}
-
-fn resolve_data_root() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join("portable.flag").exists() {
-                return dir.join("data");
+    // 服务模式下由 SCM 控制停机，不响应普通用户的 IPC Shutdown 退出指令
+    let allow_ipc_shutdown = !as_service;
+    if let Some(stop_rx) = stop_rx {
+        tokio::select! {
+            res = pipe_server::serve_named_pipe(index.clone(), allow_ipc_shutdown) => res,
+            _ = stop_rx => {
+                tracing::info!("收到 Windows SCM 停止信号，保存快照并优雅退出");
+                let _ = index.read().expect("索引读锁异常").save_to_snapshot(&snapshot_path);
+                Ok(())
             }
         }
+    } else {
+        pipe_server::serve_named_pipe(index, allow_ipc_shutdown).await
     }
-    ProjectDirs::from("io", "quickup", "QuickUp")
+}
+
+fn resolve_data_root(as_service: bool) -> PathBuf {
+    if as_service
+        && let Ok(pd) = std::env::var("ProgramData")
+    {
+        return PathBuf::from(pd).join("nookloom").join("quickup");
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir.join("portable.flag").exists()
+    {
+        return dir.join("data");
+    }
+    ProjectDirs::from("io", "nookloom", "quickup")
         .map(|p| p.data_local_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn is_existing_instance_alive(pipe_name: &str) -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_name)
-        .is_ok()
+    std::fs::OpenOptions::new().read(true).write(true).open(pipe_name).is_ok()
 }
 
 fn request_existing_shutdown(pipe_name: &str) -> Result<()> {
     use std::io::Write;
-    let mut pipe = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_name)?;
+    let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(pipe_name)?;
     let frame = launcher_protocol::encode_frame(&launcher_protocol::IpcRequest::Shutdown)?;
     pipe.write_all(&frame)?;
     pipe.flush()?;

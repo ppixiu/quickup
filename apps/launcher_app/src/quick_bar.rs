@@ -4,11 +4,13 @@
 
 use crate::icon_cache::{NativeIconCache, global_icon_cache};
 use crate::icons::{render_item_icon, render_keycap};
+use crate::preview_panel::render_context_menu_overlay;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
+use launcher_core::actions::{ActionContext, ContextAction};
 use launcher_core::engine::{ExecutionEffect, LauncherEngine};
 use launcher_core::{ItemKind, SearchAction, SearchItem};
 use platform_win::NativeHwnd;
@@ -52,6 +54,8 @@ pub struct QuickBarView {
     _search_task: Option<Task<()>>,
     /// 窗口重新唤起且保留上次搜索词时置位：首按 Backspace/Delete 直接整串清空，输入其他键则解除并正常输入
     armed_clear_on_delete: bool,
+    /// 右键浮层上下文菜单状态 `(目标上下文, 弹出坐标, 过滤后动作列表)`
+    context_menu: Option<(ActionContext, Point<Pixels>, Vec<ContextAction>)>,
     hwnd: Option<NativeHwnd>,
     open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
     open_full_cb: Arc<dyn Fn(String) + Send + Sync>,
@@ -116,6 +120,7 @@ impl QuickBarView {
             search_gen: 0,
             _search_task: None,
             armed_clear_on_delete: false,
+            context_menu: None,
             hwnd,
             open_settings_cb,
             open_full_cb,
@@ -179,10 +184,50 @@ impl QuickBarView {
 
     /// 临时隐藏快搜框（保留当前搜索文本，待下次唤醒可继续编辑或首按删除键一键清空）
     fn hide_bar(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
         if let Some(h) = self.hwnd {
             let _ = platform_win::hide_window(h);
         }
         cx.notify();
+    }
+
+    /// 在指定结果项弹出解耦式右键快捷菜单
+    fn open_context_menu(&mut self, idx: usize, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(idx) else {
+            return;
+        };
+        let path = match &item.primary_action {
+            SearchAction::OpenPath(p) | SearchAction::RevealInExplorer(p) => p.clone(),
+            _ => return,
+        };
+        self.selected_index = idx;
+        let ctx = ActionContext::from_path(
+            item.title.clone(),
+            item.kind,
+            path,
+            item.kind == ItemKind::Directory,
+        );
+        let actions = self.engine.context_actions_for(&ctx);
+        if !actions.is_empty() {
+            self.context_menu = Some((ctx, pos, actions));
+            cx.notify();
+        }
+    }
+
+    /// 执行右键菜单选中的解耦动作（后台线程执行防止 Win32 Shell 重入）
+    fn run_context_action(&mut self, action_id: String, cx: &mut Context<Self>) {
+        let Some((ctx, _, _)) = self.context_menu.take() else {
+            return;
+        };
+        self.hide_bar(cx);
+        let engine = self.engine.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = engine.execute_context_action(&action_id, &ctx) {
+                    tracing::error!(error = %err, action_id, "执行右键快捷动作失败");
+                }
+            })
+            .detach();
     }
 
     fn confirm_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -285,8 +330,14 @@ impl Render for QuickBarView {
                 this.confirm_selected(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissQuickBar, _, cx| {
-                this.hide_bar(cx);
+                if this.context_menu.is_some() {
+                    this.context_menu = None;
+                    cx.notify();
+                } else {
+                    this.hide_bar(cx);
+                }
             }))
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .border_1()
@@ -394,6 +445,21 @@ impl Render for QuickBarView {
                             ),
                     ),
             )
+            // 右键快捷操作浮层菜单
+            .children(self.context_menu.as_ref().map(|(_, pos, actions)| {
+                render_context_menu_overlay(
+                    actions,
+                    *pos,
+                    470.,
+                    250.,
+                    |this: &mut Self, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    },
+                    |this: &mut Self, action_id, cx| this.run_context_action(action_id, cx),
+                    cx,
+                )
+            }))
     }
 }
 
@@ -405,6 +471,7 @@ fn render_result_row(
 ) -> AnyElement {
     let item = &this.items[idx];
     let is_selected = idx == this.selected_index;
+    let menu_open = this.context_menu.is_some();
     let badge = match item.kind {
         ItemKind::Application => "应用",
         ItemKind::BuiltinCommand => "命令",
@@ -438,7 +505,7 @@ fn render_result_row(
                     cx.theme().transparent
                 })
                 .hover(|s| {
-                    if is_selected {
+                    if is_selected || menu_open {
                         s
                     } else {
                         s.bg(cx.theme().secondary.opacity(0.5))
@@ -446,6 +513,9 @@ fn render_result_row(
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.execute_index(idx, window, cx);
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.open_context_menu(idx, ev.position, cx);
                 }))
                 // 选中项左侧品牌强调竖条
                 .child(

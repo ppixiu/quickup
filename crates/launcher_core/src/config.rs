@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
+use launcher_protocol::{ExcludeRules, IndexScopeSpec};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -35,7 +36,7 @@ impl AppPaths {
             });
         }
 
-        let proj = ProjectDirs::from("io", "quickup", "QuickUp")
+        let proj = ProjectDirs::from("io", "nookloom", "quickup")
             .context("无法解析 Windows 系统配置与本地数据目录")?;
         Ok(Self {
             is_portable: false,
@@ -122,59 +123,30 @@ impl Default for HotkeysConfig {
     }
 }
 
-/// 文件搜索引擎后端模式（方案 A：支持 Everything 优先 + 内置索引自动兜底）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FileSearchBackendMode {
-    /// 自动模式：检测到本机 Everything 在线时优先直连 Everything，否则自动回落至内置 index_service
-    #[default]
-    Auto,
-    /// 仅使用本机 Everything IPC
-    EverythingOnly,
-    /// 仅使用 QuickUp 内置索引服务
-    BuiltinOnly,
-}
-
-impl FileSearchBackendMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "自动（优先 Everything）",
-            Self::EverythingOnly => "仅 Everything",
-            Self::BuiltinOnly => "仅内置索引",
-        }
-    }
-}
-
-/// 检索行为与过滤分组
+/// 检索行为、自研索引范围、多模式排除与右键菜单可配置项分组
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchConfig {
-    /// 文件搜索引擎后端选择
-    pub file_search_backend: FileSearchBackendMode,
-    /// 可选自定义 `Everything.exe` 路径（留空则自动探测常见安装位置）
-    pub everything_exe_path: String,
     /// 快搜框单次最多显示的条数
     pub quick_limit: usize,
     /// 是否启用中文拼音与首字母匹配
     pub enable_pinyin: bool,
-    /// 非管理员降级模式下自定义扫描的目录列表（留空则扫描默认全部固定磁盘）
-    pub index_dirs: Vec<String>,
-    /// 排除目录路径关键词
-    pub exclude_dirs: Vec<String>,
-    /// 排除文件后缀
-    pub exclude_extensions: Vec<String>,
+    /// 自研索引盘符与目录范围（默认仅索引 C 盘常规高价值目录）
+    pub index_scope: IndexScopeSpec,
+    /// 多模式排除规则（精确路径 / 目录名 / 后缀 / 通配符 / 隐藏与系统开关）
+    pub excludes: ExcludeRules,
+    /// 用户在设置页禁用的右键菜单动作 ID 列表
+    pub disabled_context_actions: Vec<String>,
 }
 
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
-            file_search_backend: FileSearchBackendMode::Auto,
-            everything_exe_path: String::new(),
             quick_limit: 12,
             enable_pinyin: true,
-            index_dirs: Vec::new(),
-            exclude_dirs: vec!["$Recycle.Bin".to_string(), "System Volume Information".to_string()],
-            exclude_extensions: vec!["tmp".to_string(), "log".to_string()],
+            index_scope: IndexScopeSpec::default(),
+            excludes: ExcludeRules::default(),
+            disabled_context_actions: Vec::new(),
         }
     }
 }

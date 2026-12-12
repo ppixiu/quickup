@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result};
 use launcher_protocol::{
-    DEFAULT_PIPE_NAME, IndexStats, IpcRequest, IpcResponse, MAX_FRAME_BYTES, SearchRequest,
-    SearchResponse, decode_payload, encode_frame,
+    DEFAULT_PIPE_NAME, ExcludeRules, IndexScopeSpec, IndexStats, IpcRequest, IpcResponse,
+    MAX_FRAME_BYTES, SearchRequest, SearchResponse, decode_payload, encode_frame,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -45,25 +45,16 @@ impl IndexServiceClient {
         }
     }
 
-    pub fn update_excludes(&self, paths: Vec<String>, extensions: Vec<String>) -> Result<()> {
-        match self.request(&IpcRequest::UpdateExcludes { paths, extensions })? {
+    pub fn update_excludes(&self, rules: ExcludeRules) -> Result<()> {
+        match self.request(&IpcRequest::UpdateExcludes(rules))? {
             IpcResponse::Ack => Ok(()),
             IpcResponse::Error(msg) => anyhow::bail!("更新排除规则失败: {msg}"),
             other => anyhow::bail!("非预期响应: {other:?}"),
         }
     }
 
-    pub fn rebuild_index(
-        &self,
-        scan_dirs: Vec<String>,
-        exclude_paths: Vec<String>,
-        exclude_extensions: Vec<String>,
-    ) -> Result<()> {
-        match self.request(&IpcRequest::RebuildIndex {
-            scan_dirs,
-            exclude_paths,
-            exclude_extensions,
-        })? {
+    pub fn rebuild_index(&self, scope: IndexScopeSpec, excludes: ExcludeRules) -> Result<()> {
+        match self.request(&IpcRequest::RebuildIndex { scope, excludes })? {
             IpcResponse::Ack => Ok(()),
             IpcResponse::Error(msg) => anyhow::bail!("触发索引重建失败: {msg}"),
             other => anyhow::bail!("非预期响应: {other:?}"),

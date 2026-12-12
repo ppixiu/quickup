@@ -22,16 +22,46 @@ pub fn scan_installed_apps() -> Vec<DiscoveredApp> {
     let mut results = Vec::new();
     let mut seen_names = HashSet::new();
 
-    // 1. 优先扫描开始菜单（用户目录 + 公共目录），名称更贴近用户认知
+    // 1. 优先扫描开始菜单（用户目录 + 公共目录），名称最贴近用户认知
     for dir in start_menu_roots() {
-        scan_start_menu_dir(&dir, 0, &mut seen_names, &mut results);
+        scan_app_dir(&dir, 0, 6, "开始菜单", true, &mut seen_names, &mut results);
     }
 
-    // 2. 补充扫描注册表 App Paths，覆盖未建开始菜单项的命令行与工具程序
+    // 2. 扫描用户与公共桌面快捷方式，覆盖仅放桌面未进开始菜单的绿色/常用软件
+    for dir in desktop_roots() {
+        scan_app_dir(&dir, 0, 1, "桌面快捷方式", false, &mut seen_names, &mut results);
+    }
+
+    // 3. 浅层扫描 %LOCALAPPDATA%\Programs（覆盖 VSCode/Cursor/开发工具等用户级安装程序）
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local_app).join("Programs");
+        if dir.is_dir() {
+            scan_app_dir(&dir, 0, 2, "用户程序目录", true, &mut seen_names, &mut results);
+        }
+    }
+
+    // 4. 补充扫描注册表 App Paths，覆盖未建开始菜单项的命令行与工具程序
     #[cfg(windows)]
     scan_registry_app_paths(&mut seen_names, &mut results);
 
     results
+}
+
+fn desktop_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(profile).join("Desktop");
+        if p.is_dir() {
+            roots.push(p);
+        }
+    }
+    if let Ok(pub_dir) = std::env::var("PUBLIC") {
+        let p = PathBuf::from(pub_dir).join("Desktop");
+        if p.is_dir() {
+            roots.push(p);
+        }
+    }
+    roots
 }
 
 fn start_menu_roots() -> Vec<PathBuf> {
@@ -51,14 +81,17 @@ fn start_menu_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn scan_start_menu_dir(
+#[allow(clippy::too_many_arguments)]
+fn scan_app_dir(
     dir: &Path,
     depth: usize,
+    max_depth: usize,
+    source: &'static str,
+    allow_exe: bool,
     seen: &mut HashSet<String>,
     out: &mut Vec<DiscoveredApp>,
 ) {
-    // 防止深层软链接循环，限制递归 6 层
-    if depth > 6 {
+    if depth > max_depth {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -67,14 +100,21 @@ fn scan_start_menu_dir(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            scan_start_menu_dir(&path, depth + 1, seen, out);
+            if depth < max_depth {
+                scan_app_dir(&path, depth + 1, max_depth, source, allow_exe, seen, out);
+            }
             continue;
         }
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
-        if !matches!(ext.as_deref(), Some("lnk") | Some("exe")) {
+        let accepted = match ext.as_deref() {
+            Some("lnk") => true,
+            Some("exe") => allow_exe,
+            _ => false,
+        };
+        if !accepted {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -89,7 +129,7 @@ fn scan_start_menu_dir(
             out.push(DiscoveredApp {
                 name: trimmed.to_string(),
                 launch_path: path,
-                source: "开始菜单",
+                source,
             });
         }
     }
@@ -175,18 +215,20 @@ fn scan_registry_app_paths(seen: &mut HashSet<String>, out: &mut Vec<DiscoveredA
         }
     }
 
+    type RegQueryFn = unsafe fn(
+        HKEY,
+        PCWSTR,
+        Option<*const u32>,
+        Option<*mut REG_VALUE_TYPE>,
+        Option<*mut u8>,
+        Option<*mut u32>,
+    ) -> windows::Win32::Foundation::WIN32_ERROR;
+
     fn read_default_reg_path(
         hkey: HKEY,
         reg_sz: REG_VALUE_TYPE,
         reg_expand: REG_VALUE_TYPE,
-        query_fn: unsafe fn(
-            HKEY,
-            PCWSTR,
-            Option<*const u32>,
-            Option<*mut REG_VALUE_TYPE>,
-            Option<*mut u8>,
-            Option<*mut u32>,
-        ) -> windows::Win32::Foundation::WIN32_ERROR,
+        query_fn: RegQueryFn,
     ) -> Option<PathBuf> {
         let mut val_type = REG_VALUE_TYPE::default();
         let mut byte_len = 0u32;
