@@ -3,6 +3,7 @@
 //! 统一收口 Win32 窗口置顶/强聚焦、Shell 默认打开/定位、本机应用扫描与独立热键/托盘消息线程。
 
 pub mod apps;
+pub mod autostart;
 pub mod dialog;
 pub mod drives;
 pub mod hotkey;
@@ -12,6 +13,9 @@ pub mod system_thread;
 pub mod window;
 
 pub use apps::{DiscoveredApp, scan_installed_apps};
+pub use autostart::{
+    is_auto_start_enabled, is_windows_apps_dark_mode, is_windows_taskbar_dark_mode, set_auto_start,
+};
 pub use dialog::{pick_exe_file_dialog, pick_folder_dialog};
 pub use drives::{LogicalDriveInfo, default_c_common_dirs, detect_logical_drives};
 pub use hotkey::{
@@ -25,14 +29,16 @@ pub use shell::{
 pub use system_thread::{HotkeyRecordEvent, SystemThreadHandle, spawn_system_thread};
 pub use window::{
     configure_quick_bar_window, force_foreground, hide_window, is_window_visible,
-    show_and_focus_window, show_normal_and_focus,
+    show_and_focus_window, show_normal_and_focus, show_popup_at,
 };
 
 /// 由独立 Win32 系统线程产生、经 `flume` 通道送往 GPUI 主线程的系统事件
 #[derive(Debug, Clone)]
 pub enum SystemEvent {
-    /// 全局热键或托盘触发：切换快搜框显隐
+    /// 全局热键或托盘左键触发：切换快搜框显隐
     ToggleQuickBar,
+    /// 托盘右键触发：在指定屏幕坐标附近弹出主题自适应 GPUI 托盘菜单
+    OpenTrayMenu { x: i32, y: i32 },
     /// 全局热键触发：进入区域截图模式
     StartCapture,
     /// 全局热键触发：从剪贴板创建置顶贴图

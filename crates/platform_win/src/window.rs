@@ -125,3 +125,47 @@ pub fn is_window_visible(handle: NativeHwnd) -> bool {
         false
     }
 }
+
+/// 在指定屏幕坐标附近展示置顶弹窗（自动避开任务栏并钳制在工作区边界内，专供美化托盘菜单使用）
+pub fn show_popup_at(handle: NativeHwnd, cursor_x: i32, cursor_y: i32, width: i32, height: i32) -> Result<()> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        };
+
+        let mut work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+
+        let margin = 8;
+        let x = (cursor_x - width / 2).clamp(work.left + margin, (work.right - width - margin).max(work.left));
+        // 若点击位于屏幕下半区（任务栏在底部），弹窗紧贴光标上方展开
+        let preferred_y = if cursor_y > (work.top + work.bottom) / 2 {
+            cursor_y - height - 10
+        } else {
+            cursor_y + 10
+        };
+        let y = preferred_y.clamp(work.top + margin, (work.bottom - height - margin).max(work.top));
+
+        let hwnd = as_hwnd(handle);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    #[cfg(not(windows))]
+    let _ = (cursor_x, cursor_y, width, height);
+    force_foreground(handle)
+}

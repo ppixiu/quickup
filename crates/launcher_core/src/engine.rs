@@ -253,9 +253,14 @@ impl LauncherEngine {
         self.context_registry.execute(action_id, ctx)
     }
 
-    /// 原子保存新配置，更新内存快照并同步更新进程内与独立索引服务的范围与排除规则
+    /// 原子保存新配置，更新内存快照、同步 Windows 开机自启注册表与索引规则
     pub fn update_config(&self, next: AppConfig) -> Result<()> {
         next.save_atomic(&self.paths.config_file())?;
+        if let Ok(exe) = std::env::current_exe()
+            && let Err(err) = platform_win::set_auto_start(next.general.auto_start, &exe)
+        {
+            tracing::warn!(error = %err, "同步 Windows 开机自启动项失败");
+        }
         {
             let mut guard = self.local_index.write().expect("进程内索引写锁异常");
             guard.update_excludes(&next.search.excludes);

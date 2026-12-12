@@ -10,8 +10,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// 当前配置文件结构版本号，用于后续平滑迁移
-pub const CURRENT_CONFIG_VERSION: u32 = 1;
+/// 当前配置文件结构版本号（新增字段均使用 `#[serde(default)]` 保证向后与前向兼容）
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
 
 /// 运行期数据目录（自动兼容标准安装模式与便携模式）
 #[derive(Debug, Clone)]
@@ -151,7 +151,107 @@ impl Default for SearchConfig {
     }
 }
 
-/// 顶层应用配置（落盘为 `config.toml`，所有字段均支持向后兼容默认值）
+/// 外观主题模式（使用 `#[serde(other)]` 保证未来版本新增枚举值时旧版本仍可平滑加载）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    /// 浅色外观
+    Light,
+    /// 深色外观
+    Dark,
+    /// 跟随 Windows 系统深浅色设置（置于末尾以支持 `#[serde(other)]` 前向兼容）
+    #[default]
+    #[serde(other)]
+    System,
+}
+
+impl ThemePreference {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色模式",
+            Self::Dark => "深色模式",
+        }
+    }
+}
+
+/// 品牌强调色预设（同样支持前向兼容回退）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentPreset {
+    /// 靛紫
+    Indigo,
+    /// 翡翠绿
+    Emerald,
+    /// 琥珀橙
+    Amber,
+    /// 玫红
+    Rose,
+    /// 科技蓝（默认品牌色，置于末尾以支持 `#[serde(other)]` 前向兼容）
+    #[default]
+    #[serde(other)]
+    Blue,
+}
+
+impl AccentPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Blue,
+        Self::Indigo,
+        Self::Emerald,
+        Self::Amber,
+        Self::Rose,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blue => "科技蓝",
+            Self::Indigo => "星云紫",
+            Self::Emerald => "翡翠绿",
+            Self::Amber => "琥珀橙",
+            Self::Rose => "珊瑚红",
+        }
+    }
+
+    /// 返回 `(主色 0xRRGGBB, 悬停色 0xRRGGBB)`
+    pub fn rgb_pair(self) -> (u32, u32) {
+        match self {
+            Self::Blue => (0x2563EB, 0x1D4ED8),
+            Self::Indigo => (0x6366F1, 0x4F46E5),
+            Self::Emerald => (0x10B981, 0x059669),
+            Self::Amber => (0xF59E0B, 0xD97706),
+            Self::Rose => (0xF43F5E, 0xE11D48),
+        }
+    }
+}
+
+/// 外观与界面主题配置分组（向后与前向完全兼容）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    /// 主题明暗偏好：跟随系统 / 浅色 / 深色
+    pub theme_mode: ThemePreference,
+    /// 全局主题强调色预设
+    pub accent_color: AccentPreset,
+    /// 是否启用紧凑列表行距（同屏展示更多搜索结果）
+    pub compact_rows: bool,
+    /// 系统托盘菜单与图标是否跟随当前外观主题自适应
+    pub adapt_tray_theme: bool,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemePreference::System,
+            accent_color: AccentPreset::Blue,
+            compact_rows: false,
+            adapt_tray_theme: true,
+        }
+    }
+}
+
+/// 顶层应用配置（落盘为 `config.toml`，所有字段均支持向后与前向兼容）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -159,6 +259,7 @@ pub struct AppConfig {
     pub general: GeneralConfig,
     pub hotkeys: HotkeysConfig,
     pub search: SearchConfig,
+    pub appearance: AppearanceConfig,
 }
 
 impl Default for AppConfig {
@@ -168,6 +269,7 @@ impl Default for AppConfig {
             general: GeneralConfig::default(),
             hotkeys: HotkeysConfig::default(),
             search: SearchConfig::default(),
+            appearance: AppearanceConfig::default(),
         }
     }
 }
@@ -231,5 +333,35 @@ mod tests {
         assert_eq!(reloaded.search.quick_limit, 20);
         assert_eq!(reloaded.hotkeys.quick_bar, "Ctrl+Space");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_is_backward_and_forward_compatible() {
+        // 1. 向后兼容：模拟 v0.1.0 旧配置文件（无 [appearance] 且含已废弃字段）
+        let old_toml = r#"
+            config_version = 1
+            [general]
+            auto_start = true
+            [search]
+            quick_limit = 16
+            legacy_everything_path = "C:\\Everything.exe"
+        "#;
+        let parsed_old: AppConfig = toml::from_str(old_toml).expect("旧版本配置应平滑加载");
+        assert!(parsed_old.general.auto_start);
+        assert_eq!(parsed_old.search.quick_limit, 16);
+        assert_eq!(parsed_old.appearance, AppearanceConfig::default());
+
+        // 2. 前向兼容：模拟未来版本新增字段与未知枚举变体
+        let future_toml = r#"
+            config_version = 99
+            future_root_flag = "enabled"
+            [appearance]
+            theme_mode = "oled_midnight"
+            accent_color = "neon_cyber"
+            future_blur_radius = 24
+        "#;
+        let parsed_future: AppConfig = toml::from_str(future_toml).expect("未来版本配置应平滑回退");
+        assert_eq!(parsed_future.appearance.theme_mode, ThemePreference::System);
+        assert_eq!(parsed_future.appearance.accent_color, AccentPreset::Blue);
     }
 }

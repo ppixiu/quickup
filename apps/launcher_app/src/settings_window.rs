@@ -5,14 +5,17 @@
 
 use crate::quick_bar::extract_native_hwnd;
 use crate::settings_pages::{
-    render_general_page, render_index_scope_page, render_rules_page, render_storage_page,
+    render_appearance_page, render_general_page, render_index_scope_page, render_rules_page,
+    render_storage_page,
 };
+use crate::theme_mgr::{app_brand_image, apply_appearance};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
+use launcher_core::config::AppearanceConfig;
 use launcher_core::engine::{FileBackendStatus, LauncherEngine};
 use launcher_protocol::{ExcludeRules, IndexScopeSpec};
 use platform_win::{
@@ -26,14 +29,16 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     General,
+    Appearance,
     IndexScope,
     ExcludeRules,
     Storage,
 }
 
 impl SettingsTab {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::General,
+        Self::Appearance,
         Self::IndexScope,
         Self::ExcludeRules,
         Self::Storage,
@@ -42,6 +47,7 @@ impl SettingsTab {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::General => "常规与快捷键",
+            Self::Appearance => "外观与主题",
             Self::IndexScope => "索引盘符与服务",
             Self::ExcludeRules => "多模式排除规则",
             Self::Storage => "存储与运行信息",
@@ -50,7 +56,8 @@ impl SettingsTab {
 
     pub(crate) fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "配置快搜展示条数、中文拼音、唤醒快捷键与右键菜单操作项",
+            Self::General => "配置开机自启、快搜展示条数、中文拼音、唤醒快捷键与右键菜单",
+            Self::Appearance => "自定义浅色/深色/跟随系统主题、强调色与系统托盘外观适配",
             Self::IndexScope => "自动检测本机盘符并勾选索引磁盘、配置 C 盘策略与独立 NTFS 服务",
             Self::ExcludeRules => "按精确路径、目录名、后缀名、通配符与隐藏属性精细剪枝排除",
             Self::Storage => "查看运行模式并快速打开配置、数据库与运行日志目录",
@@ -60,6 +67,7 @@ impl SettingsTab {
     pub(crate) fn icon(self) -> IconName {
         match self {
             Self::General => IconName::Settings,
+            Self::Appearance => IconName::AppWindow,
             Self::IndexScope => IconName::Search,
             Self::ExcludeRules => IconName::FileCode,
             Self::Storage => IconName::Folder,
@@ -71,10 +79,12 @@ pub struct SettingsView {
     pub(crate) engine: Arc<LauncherEngine>,
     sys_handle: SystemThreadHandle,
     active_tab: SettingsTab,
-    // 常规、快捷键与右键菜单配置
+    // 常规、开机自启、外观、快捷键与右键菜单配置
     pub(crate) quick_limit: usize,
+    pub(crate) auto_start: bool,
     pub(crate) silent_tray_start: bool,
     pub(crate) enable_pinyin: bool,
+    pub(crate) appearance: AppearanceConfig,
     pub(crate) disabled_actions: Vec<String>,
     pub(crate) recorded_hotkey: String,
     pub(crate) recording: bool,
@@ -149,13 +159,16 @@ impl SettingsView {
 
         let backend_status = engine.backend_status();
         let detected_drives = detect_logical_drives();
+        let actual_autostart = cfg.general.auto_start || platform_win::is_auto_start_enabled();
         Self {
             engine,
             sys_handle,
             active_tab: SettingsTab::General,
             quick_limit: cfg.search.quick_limit.clamp(1, 50),
+            auto_start: actual_autostart,
             silent_tray_start: cfg.general.silent_tray_start,
             enable_pinyin: cfg.search.enable_pinyin,
+            appearance: cfg.appearance,
             disabled_actions: cfg.search.disabled_context_actions,
             recorded_hotkey: cfg.hotkeys.quick_bar,
             recording: false,
@@ -380,6 +393,11 @@ impl SettingsView {
 }
 
 impl SettingsView {
+    /// 即时预览外观主题与强调色变更（无需重启，同步刷新所有窗口与系统托盘图标）
+    pub(crate) fn preview_appearance(&self, cx: &mut Context<Self>) {
+        apply_appearance(&self.appearance, &self.sys_handle, cx);
+    }
+
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         self.cancel_recording(cx);
 
@@ -397,12 +415,14 @@ impl SettingsView {
         }
 
         let mut next = self.engine.config_snapshot();
+        next.general.auto_start = self.auto_start;
         next.general.silent_tray_start = self.silent_tray_start;
         next.search.enable_pinyin = self.enable_pinyin;
         next.search.quick_limit = self.quick_limit.clamp(1, 50);
         next.search.index_scope = self.index_scope.clone();
         next.search.excludes = self.excludes.clone();
         next.search.disabled_context_actions = self.disabled_actions.clone();
+        next.appearance = self.appearance.clone();
         next.hotkeys.quick_bar = self.recorded_hotkey.clone();
 
         if let Err(err) = self.engine.update_config(next) {
@@ -411,6 +431,7 @@ impl SettingsView {
             cx.notify();
             return;
         }
+        apply_appearance(&self.appearance, &self.sys_handle, cx);
         self.backend_status = self.engine.backend_status();
         if let Err(err) = self.sys_handle.update_quick_bar_hotkey(&self.recorded_hotkey) {
             self.status_is_error = true;
@@ -508,15 +529,22 @@ impl SettingsView {
                             .items_center()
                             .border_b_1()
                             .border_color(cx.theme().border)
-                            .child(
+                            .child(if let Some(brand) = app_brand_image() {
+                                img(brand)
+                                    .size(px(28.))
+                                    .rounded_md()
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element()
+                            } else {
                                 h_flex()
                                     .size(px(26.))
                                     .rounded_md()
                                     .bg(cx.theme().primary.opacity(0.15))
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::new(IconName::Settings).size(px(15.)).text_color(cx.theme().primary)),
-                            )
+                                    .child(Icon::new(IconName::Settings).size(px(15.)).text_color(cx.theme().primary))
+                                    .into_any_element()
+                            })
                             .child(
                                 v_flex()
                                     .child(div().text_sm().font_semibold().child("QuickUp"))
@@ -570,6 +598,7 @@ impl Render for SettingsView {
         let tab = self.active_tab;
         let page_content = match tab {
             SettingsTab::General => render_general_page(self, cx),
+            SettingsTab::Appearance => render_appearance_page(self, cx),
             SettingsTab::IndexScope => render_index_scope_page(self, cx),
             SettingsTab::ExcludeRules => render_rules_page(self, cx),
             SettingsTab::Storage => render_storage_page(self, cx),

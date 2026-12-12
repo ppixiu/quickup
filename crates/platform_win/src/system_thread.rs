@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 /// 自定义线程消息 ID，用于唤醒 `GetMessageW` 立即处理热更新或录制状态切换
@@ -47,6 +46,11 @@ enum SystemCommand {
         spec: String,
         reply_tx: flume::Sender<HotkeyConflict>,
     },
+    UpdateTrayIcon {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
 }
 
 struct RecordingSession {
@@ -65,6 +69,8 @@ struct HookContext {
 static HOOK_CTX: OnceLock<HookContext> = OnceLock::new();
 /// 快搜框原生句柄（用于可见态下检测点击外部区域并立即自动隐藏，无锁读取零开销）
 static QUICK_BAR_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 自定义美化托盘弹窗原生句柄（可见态下点击外部区域自动隐藏）
+static TRAY_MENU_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[cfg(windows)]
 fn wake_system_thread(tid: u32) {
@@ -118,6 +124,18 @@ impl SystemThreadHandle {
     /// 注册快搜框原生句柄，启用“鼠标点击窗口外部自动隐藏”能力
     pub fn set_quick_bar_hwnd(&self, hwnd: crate::NativeHwnd) {
         QUICK_BAR_HWND.store(hwnd.0, Ordering::Release);
+    }
+
+    /// 注册主题自适应托盘弹窗原生句柄，启用“鼠标点击外部自动隐藏”能力
+    pub fn set_tray_menu_hwnd(&self, hwnd: crate::NativeHwnd) {
+        TRAY_MENU_HWND.store(hwnd.0, Ordering::Release);
+    }
+
+    /// 运行期热替换系统托盘高清 RGBA 图标（用于跟随外观主题与强调色动态适配）
+    pub fn update_tray_icon(&self, rgba: Vec<u8>, width: u32, height: u32) {
+        let _ = self.cmd_tx.send(SystemCommand::UpdateTrayIcon { rgba, width, height });
+        #[cfg(windows)]
+        wake_system_thread(self.win32_tid.load(Ordering::Acquire));
     }
 
     /// 精确探测某个候选快捷键是否与系统或其他软件冲突（自动临时避开 QuickUp 自身已注册热键）
@@ -186,21 +204,8 @@ fn run_system_loop(
     let mut active_combo: Option<HotKey> = None;
     apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
 
-    let item_toggle = MenuItem::new("显示/隐藏快搜框", true, None);
-    let item_settings = MenuItem::new("设置", true, None);
-    let item_quit = MenuItem::new("退出 QuickUp", true, None);
-    let id_toggle = item_toggle.id().clone();
-    let id_settings = item_settings.id().clone();
-    let id_quit = item_quit.id().clone();
-
-    let menu = Menu::new();
-    let _ = menu.append(&item_toggle);
-    let _ = menu.append(&item_settings);
-    let _ = menu.append(&item_quit);
-
-    let _tray = TrayIconBuilder::new()
-        .with_tooltip("QuickUp 快速启动器")
-        .with_menu(Box::new(menu))
+    let tray = TrayIconBuilder::new()
+        .with_tooltip("QuickUp 桌面快速启动器")
         .with_icon(build_default_tray_icon()?)
         .build()
         .context("创建系统托盘图标失败")?;
@@ -262,6 +267,11 @@ fn run_system_loop(
                             apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
                             let _ = reply_tx.send(conflict);
                         }
+                        SystemCommand::UpdateTrayIcon { rgba, width, height } => {
+                            if let Ok(icon) = Icon::from_rgba(rgba, width, height) {
+                                let _ = tray.set_icon(Some(icon));
+                            }
+                        }
                     }
                 }
             }
@@ -269,13 +279,7 @@ fn run_system_loop(
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            drain_platform_events(
-                active_combo.map(|h| h.id()),
-                &id_toggle,
-                &id_settings,
-                &id_quit,
-                &tx,
-            );
+            drain_platform_events(active_combo.map(|h| h.id()), &tx);
         }
 
         if let Some(h) = mouse_hook {
@@ -400,11 +404,14 @@ unsafe extern "system" fn mouse_ll_proc(
     if code == HC_ACTION as i32 {
         let msg = wparam.0 as u32;
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
-            let raw_hwnd = QUICK_BAR_HWND.load(Ordering::Acquire);
-            if raw_hwnd != 0 {
+            let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            for slot in [&QUICK_BAR_HWND, &TRAY_MENU_HWND] {
+                let raw_hwnd = slot.load(Ordering::Acquire);
+                if raw_hwnd == 0 {
+                    continue;
+                }
                 let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
                 if unsafe { IsWindowVisible(hwnd).as_bool() } {
-                    let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
                     let mut rect = RECT::default();
                     if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
                         let inside = ms.pt.x >= rect.left
@@ -424,37 +431,44 @@ unsafe extern "system" fn mouse_ll_proc(
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-fn drain_platform_events(
-    active_combo_id: Option<u32>,
-    id_toggle: &tray_icon::menu::MenuId,
-    id_settings: &tray_icon::menu::MenuId,
-    id_quit: &tray_icon::menu::MenuId,
-    tx: &flume::Sender<SystemEvent>,
-) {
+fn drain_platform_events(active_combo_id: Option<u32>, tx: &flume::Sender<SystemEvent>) {
     while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
         if ev.state == HotKeyState::Pressed && Some(ev.id) == active_combo_id {
             let _ = tx.send(SystemEvent::ToggleQuickBar);
         }
     }
-    while let Ok(ev) = MenuEvent::receiver().try_recv() {
-        if ev.id == *id_toggle {
-            let _ = tx.send(SystemEvent::ToggleQuickBar);
-        } else if ev.id == *id_settings {
-            let _ = tx.send(SystemEvent::OpenSettings);
-        } else if ev.id == *id_quit {
-            let _ = tx.send(SystemEvent::QuitApp);
-        }
-    }
     while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
         if let TrayIconEvent::Click {
-            button: MouseButton::Left,
+            button,
             button_state: MouseButtonState::Up,
             ..
         } = ev
         {
-            let _ = tx.send(SystemEvent::ToggleQuickBar);
+            match button {
+                MouseButton::Left => {
+                    let _ = tx.send(SystemEvent::ToggleQuickBar);
+                }
+                MouseButton::Right => {
+                    let (x, y) = current_cursor_pos();
+                    let _ = tx.send(SystemEvent::OpenTrayMenu { x, y });
+                }
+                _ => {}
+            }
         }
     }
+}
+
+fn current_cursor_pos() -> (i32, i32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            return (pt.x, pt.y);
+        }
+    }
+    (1600, 960)
 }
 
 /// 在内存中生成 16x16 圆角蓝色 Q 托盘图标，无需外部 `.ico` 文件依赖

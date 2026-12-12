@@ -2,7 +2,7 @@
 
 [package]
 name = "quickup_setup"
-version = "0.1.0"
+version = "1.0.1"
 edition = "2024"
 
 [dependencies.windows]
@@ -23,3 +23,6 @@ features = [
 opt-level = "z"
 lto = true
 strip = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

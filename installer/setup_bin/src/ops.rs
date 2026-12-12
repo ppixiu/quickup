@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
-pub const APP_VERSION: &str = "0.1.0";
+pub const APP_VERSION: &str = "1.0.1";
 pub const SERVICE_NAME: &str = "QuickUpIndexService";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 

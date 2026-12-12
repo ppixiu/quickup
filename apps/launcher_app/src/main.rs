@@ -11,6 +11,8 @@ mod preview_panel;
 mod quick_bar;
 mod settings_pages;
 mod settings_window;
+mod theme_mgr;
+mod tray_menu;
 
 use anyhow::Result;
 use full_window::{FullWindowView, bind_full_window_keys};
@@ -69,6 +71,8 @@ fn main() -> Result<()> {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // 启动即应用用户保存的外观主题（浅色/深色/跟随系统 + 强调色 + 高清托盘图标）
+            theme_mgr::apply_appearance(&cfg.appearance, &sys_handle, cx);
             bind_quick_bar_keys(cx);
             bind_full_window_keys(cx);
 
@@ -188,6 +192,52 @@ fn main() -> Result<()> {
                 },
             );
 
+            // 预创建主题自适应美化托盘弹窗（常驻隐藏复用，右键托盘瞬间在鼠标上方展开）
+            let (tm_toggle_tx, tm_toggle_rx) = flume::unbounded::<()>();
+            let tm_toggle_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = tm_toggle_tx.send(());
+            });
+            let tm_quit_engine = engine.clone();
+            let tm_quit_cb: Arc<dyn Fn(&mut App) + Send + Sync> = Arc::new(move |cx| {
+                tm_quit_engine.shutdown_index_service();
+                cx.quit();
+            });
+            let tm_bounds = Bounds::centered(
+                None,
+                size(px(tray_menu::TRAY_MENU_W), px(tray_menu::TRAY_MENU_H)),
+                cx,
+            );
+            let tm_engine = engine.clone();
+            let tm_sys = sys_handle.clone();
+            let tm_full_cb = open_full_cb.clone();
+            let tm_settings_cb = open_settings_cb.clone();
+            let tray_menu_task = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(tm_bounds)),
+                    titlebar: None,
+                    kind: WindowKind::PopUp,
+                    focus: false,
+                    show: false,
+                    is_resizable: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        tray_menu::TrayMenuView::new(
+                            tm_engine,
+                            tm_sys,
+                            tm_toggle_cb,
+                            tm_full_cb,
+                            tm_settings_cb,
+                            tm_quit_cb,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+
             // 零轮询异步桥接：消费 Win32 系统线程的 `flume` 事件
             let loop_settings_cb = open_settings_cb.clone();
             let loop_qb_slot = qb_hwnd_shared.clone();
@@ -198,6 +248,15 @@ fn main() -> Result<()> {
                     tracing::error!("创建 QuickBar 窗口失败");
                     return;
                 };
+                let tray_menu_pair = tray_menu_task.await.ok();
+                let tm_hwnd = tray_menu_pair.as_ref().and_then(|(w, v)| {
+                    w.update(cx, |_, _, cx| v.read(cx).hwnd()).ok().flatten()
+                });
+                if let Some(h) = tm_hwnd {
+                    let _ = platform_win::configure_quick_bar_window(h);
+                    loop_sys_handle.set_tray_menu_hwnd(h);
+                }
+
                 // 缓存原生 HWND，并注册给底层鼠标钩子启用“点击外部区域自动隐藏”
                 let qb_hwnd = qb_window
                     .update(cx, |_, _, cx| qb_view.read(cx).hwnd())
@@ -218,6 +277,26 @@ fn main() -> Result<()> {
                     });
                 }
 
+                // 监听美化托盘弹窗的“显示/隐藏快搜框”回调
+                let qb_win_for_tm = qb_window;
+                let qb_view_for_tm = qb_view.clone();
+                cx.spawn(async move |cx| {
+                    while tm_toggle_rx.recv_async().await.is_ok() {
+                        if let Some(h) = qb_hwnd {
+                            if platform_win::is_window_visible(h) {
+                                let _ = platform_win::hide_window(h);
+                            } else {
+                                let _ = platform_win::show_and_focus_window(h);
+                                let _ = qb_win_for_tm.update(cx, |_, window, cx| {
+                                    window.activate_window();
+                                    qb_view_for_tm.update(cx, |view, cx| view.on_show(window, cx));
+                                });
+                            }
+                        }
+                    }
+                })
+                .detach();
+
                 while let Ok(event) = sys_rx.recv_async().await {
                     match event {
                         SystemEvent::ToggleQuickBar => {
@@ -231,6 +310,23 @@ fn main() -> Result<()> {
                                         qb_view.update(cx, |view, cx| view.on_show(window, cx));
                                     });
                                 }
+                            }
+                        }
+                        SystemEvent::OpenTrayMenu { x, y } => {
+                            if let (Some(h), Some((tm_win, tm_view))) = (tm_hwnd, &tray_menu_pair) {
+                                let _ = tm_win.update(cx, |_, _, cx| {
+                                    tm_view.update(cx, |view, cx| view.refresh_status(cx));
+                                });
+                                let _ = platform_win::show_popup_at(
+                                    h,
+                                    x,
+                                    y,
+                                    tray_menu::TRAY_MENU_W as i32,
+                                    tray_menu::TRAY_MENU_H as i32,
+                                );
+                                let _ = tm_win.update(cx, |_, window, _| {
+                                    window.activate_window();
+                                });
                             }
                         }
                         SystemEvent::OpenSettings => {

@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
+use launcher_core::config::{AccentPreset, ThemePreference};
 use gpui_kit::*;
 
 fn setting_card(cx: &App) -> Div {
@@ -122,6 +123,7 @@ pub(crate) fn render_general_page(
         .child(
             setting_card(cx)
                 .child(div().text_sm().font_semibold().child("启动与检索行为"))
+                .child(render_toggle_row("toggle-auto-start", "开机自动启动 QuickUp", "登录 Windows 时自动在后台启动（写入当前用户启动项，无需管理员权限）", view.auto_start, |this, _| this.auto_start = !this.auto_start, cx))
                 .child(render_toggle_row("toggle-silent-tray", "启动时静默驻留托盘", "开启后启动不自动弹出快搜框，仅按快捷键唤起", view.silent_tray_start, |this, _| this.silent_tray_start = !this.silent_tray_start, cx))
                 .child(render_toggle_row("toggle-enable-pinyin", "启用中文拼音与首字母检索", "支持应用与全盘中文文件的全拼/首字母检索（如 wx → 微信）", view.enable_pinyin, |this, _| this.enable_pinyin = !this.enable_pinyin, cx)),
         )
@@ -566,6 +568,117 @@ pub(crate) fn render_storage_page(
                 .child(path_row("open-cfg-row", "配置文件 (config.toml)", paths.config_file().display().to_string(), cfg_dir, cx))
                 .child(path_row("open-db-row", "业务数据库 (quickup.db)", paths.database_file().display().to_string(), data_dir, cx))
                 .child(path_row("open-log-row", "运行日志目录 (logs/)", logs_dir.display().to_string(), logs_dir, cx)),
+        )
+        .into_any_element()
+}
+
+/// 分页 2：外观与主题配置（跟随系统/浅色/深色、五色强调色板、紧凑行距与托盘自适应）
+pub(crate) fn render_appearance_page(
+    view: &SettingsView,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let current_mode = view.appearance.theme_mode;
+    let current_accent = view.appearance.accent_color;
+
+    let mode_cards = [
+        (ThemePreference::System, "跟随系统", "自动匹配 Windows 深浅色设置", rgb(0x64748b), rgb(0x0f172a)),
+        (ThemePreference::Light, "浅色模式", "清爽明亮，适合日间办公环境", rgb(0xf8fafc), rgb(0xe2e8f0)),
+        (ThemePreference::Dark, "深色模式", "沉浸护眼，夜间与高对比度首选", rgb(0x18181b), rgb(0x27272a)),
+    ];
+
+    v_flex()
+        .gap_4()
+        // 1. 主题模式可视化卡片
+        .child(
+            setting_card(cx)
+                .child(div().text_sm().font_semibold().child("外观主题模式（点击即时预览）"))
+                .child(
+                    h_flex().gap_2p5().children(mode_cards.into_iter().map(|(mode, title, desc, c1, c2)| {
+                        let active = mode == current_mode;
+                        v_flex()
+                            .id(("theme-card", mode as usize))
+                            .flex_1()
+                            .p_3()
+                            .gap_2()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(if active { cx.theme().accent } else { cx.theme().background })
+                            .border_1()
+                            .border_color(if active { cx.theme().primary } else { cx.theme().border })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.appearance.theme_mode = mode;
+                                this.preview_appearance(cx);
+                                cx.notify();
+                            }))
+                            // 迷你窗口明暗示意色块
+                            .child(
+                                h_flex()
+                                    .h(px(28.))
+                                    .w_full()
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .child(div().flex_1().h_full().bg(c1))
+                                    .child(div().flex_1().h_full().bg(c2)),
+                            )
+                            .child(div().text_sm().font_medium().child(title))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(desc))
+                    })),
+                ),
+        )
+        // 2. 品牌强调色色卡
+        .child(
+            setting_card(cx)
+                .child(div().text_sm().font_semibold().child("主题强调色"))
+                .child(
+                    h_flex().gap_2().flex_wrap().children(AccentPreset::ALL.into_iter().map(|preset| {
+                        let active = preset == current_accent;
+                        let (primary_hex, _) = preset.rgb_pair();
+                        h_flex()
+                            .id(("accent-swatch", preset as usize))
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .rounded_md()
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(if active { cx.theme().accent } else { cx.theme().background })
+                            .border_1()
+                            .border_color(if active { cx.theme().primary } else { cx.theme().border })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.appearance.accent_color = preset;
+                                this.preview_appearance(cx);
+                                cx.notify();
+                            }))
+                            .child(div().size(px(14.)).rounded_full().bg(rgb(primary_hex)))
+                            .child(div().text_xs().font_medium().child(preset.label()))
+                    })),
+                ),
+        )
+        // 3. 密度与系统托盘主题自适应开关
+        .child(
+            setting_card(cx)
+                .child(div().text_sm().font_semibold().child("界面密度与系统托盘适配"))
+                .child(render_toggle_row(
+                    "toggle-compact-rows",
+                    "紧凑搜索列表行距",
+                    "略微收紧快搜结果行高，使同一窗口展示更多命中条目",
+                    view.appearance.compact_rows,
+                    |this, _| this.appearance.compact_rows = !this.appearance.compact_rows,
+                    cx,
+                ))
+                .child(render_toggle_row(
+                    "toggle-tray-adapt",
+                    "系统托盘图标与右键菜单跟随外观主题自适应",
+                    "右键托盘弹出主题化现代菜单，图标随当前强调色与 Windows 任务栏明暗自动调整",
+                    view.appearance.adapt_tray_theme,
+                    |this, cx| {
+                        this.appearance.adapt_tray_theme = !this.appearance.adapt_tray_theme;
+                        this.preview_appearance(cx);
+                    },
+                    cx,
+                )),
         )
         .into_any_element()
 }

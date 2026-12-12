@@ -1,6 +1,6 @@
-; QuickUp v0.1.0 Inno Setup 6 标准安装脚本（CI/CD 与二次定制备用）
+; QuickUp v1.0.1 Inno Setup 6 标准安装脚本（CI/CD 与二次定制备用）
 #define MyAppName "QuickUp"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Nookloom"
 #define MyAppExeName "quickup.exe"
 #define MyServiceExeName "quickup_index_service.exe"
@@ -15,6 +15,7 @@ DefaultDirName={autopf}\nookloom\quickup
 DefaultGroupName={#MyAppName}
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
+SetupIconFile=..\assets\quickup.ico
 OutputDir=..\dist
 OutputBaseFilename=QuickUp-InnoSetup-{#MyAppVersion}-x64
 Compression=lzma2/ultra64

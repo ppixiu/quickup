@@ -472,6 +472,7 @@ fn render_result_row(
     let item = &this.items[idx];
     let is_selected = idx == this.selected_index;
     let menu_open = this.context_menu.is_some();
+    let compact = this.engine.config_snapshot().appearance.compact_rows;
     let badge = match item.kind {
         ItemKind::Application => "应用",
         ItemKind::BuiltinCommand => "命令",
@@ -494,7 +495,7 @@ fn render_result_row(
                 .id(("quick-item", idx))
                 .pl_1p5()
                 .pr_3()
-                .py_1p5()
+                .py(if compact { px(3.) } else { px(6.) })
                 .rounded_md()
                 .justify_between()
                 .items_center()
