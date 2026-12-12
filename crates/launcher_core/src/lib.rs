@@ -1,6 +1,10 @@
 //! QuickUp 核心领域层：聚合检索、Frecency 排序、动作分发与配置管理
 
+pub mod app_provider;
 pub mod config;
+pub mod engine;
+pub mod ipc_client;
+pub mod storage;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

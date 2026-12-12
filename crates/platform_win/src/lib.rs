@@ -1,14 +1,31 @@
 //! Windows 平台系统集成封装模块
 //!
-//! 统一收口 Win32 窗口置顶/强聚焦、多屏 DPI 计算、Shell 默认打开以及系统级事件定义。
+//! 统一收口 Win32 窗口置顶/强聚焦、Shell 默认打开/定位、本机应用扫描与独立热键/托盘消息线程。
 
-use anyhow::Result;
-use std::path::Path;
+pub mod apps;
+pub mod everything;
+pub mod hotkey;
+pub mod shell;
+pub mod system_thread;
+pub mod window;
+
+pub use apps::{DiscoveredApp, scan_installed_apps};
+pub use everything::{
+    EverythingHit, EverythingSearchResult, EverythingStatus, detect_everything_exe,
+    query_everything, query_everything_status,
+};
+pub use hotkey::{DoubleTapModifier, HotkeyBinding, parse_hotkey_binding};
+pub use shell::{launch_elevated, open_with_default_app, reveal_in_explorer};
+pub use system_thread::{SystemThreadHandle, spawn_system_thread};
+pub use window::{
+    configure_quick_bar_window, force_foreground, hide_window, is_window_visible,
+    show_and_focus_window, show_normal_and_focus,
+};
 
 /// 由独立 Win32 系统线程产生、经 `flume` 通道送往 GPUI 主线程的系统事件
 #[derive(Debug, Clone)]
 pub enum SystemEvent {
-    /// 全局热键触发：切换快搜框显隐
+    /// 全局热键或托盘触发：切换快搜框显隐
     ToggleQuickBar,
     /// 全局热键触发：进入区域截图模式
     StartCapture,
@@ -27,15 +44,3 @@ pub enum SystemEvent {
 /// 跨 crate 传递的轻量窗口句柄封装（避免上层直接耦合 `windows::Win32::Foundation::HWND`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NativeHwnd(pub isize);
-
-/// 强制将指定窗口拉至前台并获取输入焦点（Phase 1 实现 `AttachThreadInput` 封装）
-pub fn force_foreground(_hwnd: NativeHwnd) -> Result<()> {
-    // Phase 1 中补齐 Win32 前台线程挂载与 SetForegroundWindow 调用
-    Ok(())
-}
-
-/// 使用系统默认关联程序打开指定文件或目录（Phase 1 实现 `ShellExecuteW` 封装）
-pub fn open_with_default_app(path: &Path) -> Result<()> {
-    tracing::debug!(target = %path.display(), "请求通过系统默认程序打开路径（Phase 0 占位）");
-    Ok(())
-}

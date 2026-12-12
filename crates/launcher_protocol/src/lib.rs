@@ -63,6 +63,8 @@ pub struct IndexStats {
     pub indexed_volumes: usize,
     pub total_entries: u64,
     pub ready: bool,
+    /// `true` 表示已启用全盘 NTFS USN 索引，`false` 表示目录扫描降级模式
+    pub used_ntfs: bool,
 }
 
 /// 客户端发往索引服务的 IPC 请求枚举
@@ -73,6 +75,14 @@ pub enum IpcRequest {
     GetStats,
     /// 热更新索引排除目录与后缀规则
     UpdateExcludes { paths: Vec<String>, extensions: Vec<String> },
+    /// 更新降级扫描目录与排除规则并触发重建
+    RebuildIndex {
+        scan_dirs: Vec<String>,
+        exclude_paths: Vec<String>,
+        exclude_extensions: Vec<String>,
+    },
+    /// 优雅停止当前索引服务实例（用于重启/升级替换旧进程）
+    Shutdown,
 }
 
 /// 索引服务返回给客户端的 IPC 响应枚举

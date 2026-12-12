@@ -20,9 +20,10 @@ capture_ocr = { path = "crates/capture_ocr" }
 
 # UI 框架
 gpui-kit = { version = "0.13", features = ["gpui-fast"] }
+raw-window-handle = "0.6"
 
 # 异步、并发与日志
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 flume = "0.11"
 anyhow = "1"
 tracing = "0.1"
@@ -49,12 +50,29 @@ blake3 = "1"
 version = "0.61"
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Media_Ocr",
     "Graphics_Imaging",
     "Storage_Streams",
 ]
+
+# Debug 开发模式下对检索热路径依赖开启优化，消除 60 万文件扫描的 Debug 性能鸿沟
+[profile.dev.package.nucleo-matcher]
+opt-level = 3
+
+[profile.dev.package.bincode]
+opt-level = 3
+
+[profile.dev.package.index_service]
+opt-level = 2

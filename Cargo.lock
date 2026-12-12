@@ -3911,8 +3911,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bincode",
+ "directories",
  "launcher_protocol",
  "nucleo-matcher",
+ "serde",
  "tokio",
  "tracing",
  "tracing-appender",
@@ -4271,6 +4273,7 @@ dependencies = [
  "launcher_core",
  "launcher_protocol",
  "platform_win",
+ "raw-window-handle",
  "tokio",
  "tracing",
  "tracing-appender",
@@ -5789,7 +5792,10 @@ name = "platform_win"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flume 0.11.1",
+ "global-hotkey",
  "tracing",
+ "tray-icon",
  "windows 0.61.3",
 ]
 
