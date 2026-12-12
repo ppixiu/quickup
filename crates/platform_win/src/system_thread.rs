@@ -3,7 +3,10 @@
 //! 集中托管 `global-hotkey`、`WH_KEYBOARD_LL` 双击修饰键钩子与 `tray-icon`，支持运行时热重绑快捷键。
 
 use crate::SystemEvent;
-use crate::hotkey::{DoubleTapDetector, HotkeyBinding, parse_hotkey_binding};
+use crate::hotkey::{
+    DoubleTapDetector, HotkeyBinding, HotkeyConflict, HotkeyRecorderState, RecorderOutput,
+    check_hotkey_conflict, parse_hotkey_binding,
+};
 use anyhow::{Context, Result};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -14,22 +17,65 @@ use std::time::Instant;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-/// 自定义线程消息 ID，用于唤醒 `GetMessageW` 立即应用快捷键热更新
+/// 自定义线程消息 ID，用于唤醒 `GetMessageW` 立即处理热更新或录制状态切换
 #[cfg(windows)]
 const WM_APP_SYNC_CMD: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
+/// 快捷键录制会话发回设置页的实时事件
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyRecordEvent {
+    /// 交互提示（例如“再按一次 Ctrl 确认 Ctrl+Ctrl”）
+    Hint(String),
+    /// 用户按下 Esc 取消录制
+    Cancelled,
+    /// 已捕获完整快捷键并完成系统全局冲突探测
+    Captured {
+        spec: String,
+        conflict: HotkeyConflict,
+    },
+}
+
 enum SystemCommand {
     UpdateQuickBarHotkey(HotkeyBinding),
+    StartRecording(flume::Sender<HotkeyRecordEvent>),
+    StopRecording,
+    FinishRecordingProbe {
+        spec: String,
+        reply_tx: flume::Sender<HotkeyRecordEvent>,
+    },
+    ProbeHotkey {
+        spec: String,
+        reply_tx: flume::Sender<HotkeyConflict>,
+    },
+}
+
+struct RecordingSession {
+    state: HotkeyRecorderState,
+    reply_tx: flume::Sender<HotkeyRecordEvent>,
 }
 
 struct HookContext {
     detector: Mutex<DoubleTapDetector>,
+    recording: Mutex<Option<RecordingSession>>,
     tx: flume::Sender<SystemEvent>,
+    cmd_tx: flume::Sender<SystemCommand>,
+    win32_tid: Arc<AtomicU32>,
 }
 
 static HOOK_CTX: OnceLock<HookContext> = OnceLock::new();
 
-/// 系统线程控制句柄（支持从 UI 线程实时热重绑全局快捷键）
+#[cfg(windows)]
+fn wake_system_thread(tid: u32) {
+    if tid != 0 {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_APP_SYNC_CMD, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// 系统线程控制句柄（支持热重绑全局快捷键与防误触底层录制模式）
 #[derive(Clone)]
 pub struct SystemThreadHandle {
     cmd_tx: flume::Sender<SystemCommand>,
@@ -42,17 +88,42 @@ impl SystemThreadHandle {
         let binding = parse_hotkey_binding(spec)?;
         let _ = self.cmd_tx.send(SystemCommand::UpdateQuickBarHotkey(binding));
         #[cfg(windows)]
-        {
-            let tid = self.win32_tid.load(Ordering::Acquire);
-            if tid != 0 {
-                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
-                unsafe {
-                    let _ = PostThreadMessageW(tid, WM_APP_SYNC_CMD, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
+        wake_system_thread(self.win32_tid.load(Ordering::Acquire));
         Ok(())
+    }
+
+    /// 进入底层无冲突快捷键录制模式（暂停自身热键并拦截系统/第三方快捷键防止误触发）
+    pub fn begin_hotkey_recording(&self) -> flume::Receiver<HotkeyRecordEvent> {
+        let (tx, rx) = flume::unbounded();
+        let _ = self.cmd_tx.send(SystemCommand::StartRecording(tx));
+        #[cfg(windows)]
+        wake_system_thread(self.win32_tid.load(Ordering::Acquire));
+        rx
+    }
+
+    /// 退出快捷键录制模式并立即恢复 QuickUp 原有全局热键
+    pub fn end_hotkey_recording(&self) {
+        if let Some(ctx) = HOOK_CTX.get()
+            && let Ok(mut guard) = ctx.recording.lock()
+        {
+            *guard = None;
+        }
+        let _ = self.cmd_tx.send(SystemCommand::StopRecording);
+        #[cfg(windows)]
+        wake_system_thread(self.win32_tid.load(Ordering::Acquire));
+    }
+
+    /// 精确探测某个候选快捷键是否与系统或其他软件冲突（自动临时避开 QuickUp 自身已注册热键）
+    pub fn probe_hotkey_conflict(&self, spec: &str) -> HotkeyConflict {
+        let (tx, rx) = flume::bounded(1);
+        let _ = self.cmd_tx.send(SystemCommand::ProbeHotkey {
+            spec: spec.to_string(),
+            reply_tx: tx,
+        });
+        #[cfg(windows)]
+        wake_system_thread(self.win32_tid.load(Ordering::Acquire));
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .unwrap_or_else(|_| check_hotkey_conflict(spec))
     }
 }
 
@@ -66,10 +137,13 @@ pub fn spawn_system_thread(
     let win32_tid = Arc::new(AtomicU32::new(0));
     let tid_slot = win32_tid.clone();
 
+    let cmd_tx_for_hook = cmd_tx.clone();
     thread::Builder::new()
         .name("quickup-win32-sys".to_string())
         .spawn(move || {
-            if let Err(err) = run_system_loop(initial_binding, ev_tx, cmd_rx, tid_slot) {
+            if let Err(err) =
+                run_system_loop(initial_binding, ev_tx, cmd_tx_for_hook, cmd_rx, tid_slot)
+            {
                 tracing::error!(error = %err, "Win32 系统事件线程异常退出");
             }
         })
@@ -81,6 +155,7 @@ pub fn spawn_system_thread(
 fn run_system_loop(
     initial_binding: HotkeyBinding,
     tx: flume::Sender<SystemEvent>,
+    cmd_tx: flume::Sender<SystemCommand>,
     cmd_rx: flume::Receiver<SystemCommand>,
     tid_slot: Arc<AtomicU32>,
 ) -> Result<()> {
@@ -90,15 +165,19 @@ fn run_system_loop(
         tid_slot.store(tid, Ordering::Release);
     }
 
-    // 初始化低级键盘钩子共享上下文（用于双击 Ctrl/Alt/Shift 检测）
+    // 初始化低级键盘钩子共享上下文（兼顾双击修饰键唤醒与无冲突快捷键录制）
     let _ = HOOK_CTX.set(HookContext {
         detector: Mutex::new(DoubleTapDetector::default()),
+        recording: Mutex::new(None),
         tx: tx.clone(),
+        cmd_tx,
+        win32_tid: tid_slot,
     });
 
     let hk_manager = GlobalHotKeyManager::new().context("初始化全局热键管理器失败")?;
+    let mut saved_binding = initial_binding;
     let mut active_combo: Option<HotKey> = None;
-    apply_hotkey_binding(&hk_manager, &mut active_combo, initial_binding);
+    apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
 
     let item_toggle = MenuItem::new("显示/隐藏快搜框", true, None);
     let item_settings = MenuItem::new("设置", true, None);
@@ -134,8 +213,47 @@ fn run_system_loop(
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
             if msg.message == WM_APP_SYNC_CMD {
-                while let Ok(SystemCommand::UpdateQuickBarHotkey(next)) = cmd_rx.try_recv() {
-                    apply_hotkey_binding(&hk_manager, &mut active_combo, next);
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        SystemCommand::UpdateQuickBarHotkey(next) => {
+                            saved_binding = next;
+                            apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
+                        }
+                        SystemCommand::StartRecording(reply_tx) => {
+                            // 暂停 QuickUp 自身热键，既防自触发也避免冲突探测把自身误判为外部占用
+                            if let Some(prev) = active_combo.take() {
+                                let _ = hk_manager.unregister(prev);
+                            }
+                            if let Some(ctx) = HOOK_CTX.get() {
+                                ctx.detector.lock().unwrap().set_target(None);
+                                *ctx.recording.lock().unwrap() = Some(RecordingSession {
+                                    state: HotkeyRecorderState::default(),
+                                    reply_tx,
+                                });
+                            }
+                        }
+                        SystemCommand::StopRecording => {
+                            if let Some(ctx) = HOOK_CTX.get() {
+                                *ctx.recording.lock().unwrap() = None;
+                            }
+                            apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
+                        }
+                        SystemCommand::FinishRecordingProbe { spec, reply_tx } => {
+                            // 趁自身热键仍处于暂停态，用 Win32 RegisterHotKey 精准探测外部全局占用
+                            let conflict = check_hotkey_conflict(&spec);
+                            let _ = reply_tx.send(HotkeyRecordEvent::Captured { spec, conflict });
+                            apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
+                        }
+                        SystemCommand::ProbeHotkey { spec, reply_tx } => {
+                            // 临时解绑自身热键再探测，避免自身当前快捷键产生假阳性冲突
+                            if let Some(prev) = active_combo.take() {
+                                let _ = hk_manager.unregister(prev);
+                            }
+                            let conflict = check_hotkey_conflict(&spec);
+                            apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
+                            let _ = reply_tx.send(conflict);
+                        }
+                    }
                 }
             }
             unsafe {
@@ -209,10 +327,42 @@ unsafe extern "system" fn keyboard_ll_proc(
         if is_down || is_up {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             if let Some(ctx) = HOOK_CTX.get() {
-                if let Ok(mut detector) = ctx.detector.try_lock() {
-                    if detector.on_key_event(kb.vkCode, is_down, Instant::now()) {
-                        let _ = ctx.tx.send(SystemEvent::ToggleQuickBar);
+                // 若处于快捷键录制态，优先由底层录制状态机消费并拦截，防止触发系统或第三方全局快捷键
+                if let Ok(mut rec_guard) = ctx.recording.try_lock()
+                    && let Some(session) = rec_guard.as_mut()
+                {
+                    let (out, swallow) = session.state.on_key_event(kb.vkCode, is_down, Instant::now());
+                    match out {
+                        RecorderOutput::Pending => {}
+                        RecorderOutput::Hint(msg) => {
+                            let _ = session.reply_tx.send(HotkeyRecordEvent::Hint(msg));
+                        }
+                        RecorderOutput::Cancelled => {
+                            let reply_tx = session.reply_tx.clone();
+                            *rec_guard = None;
+                            let _ = reply_tx.send(HotkeyRecordEvent::Cancelled);
+                            let _ = ctx.cmd_tx.send(SystemCommand::StopRecording);
+                            wake_system_thread(ctx.win32_tid.load(Ordering::Acquire));
+                        }
+                        RecorderOutput::Captured(spec) => {
+                            let reply_tx = session.reply_tx.clone();
+                            *rec_guard = None;
+                            let _ = ctx
+                                .cmd_tx
+                                .send(SystemCommand::FinishRecordingProbe { spec, reply_tx });
+                            wake_system_thread(ctx.win32_tid.load(Ordering::Acquire));
+                        }
                     }
+                    if swallow {
+                        return windows::Win32::Foundation::LRESULT(1);
+                    }
+                    return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+                }
+
+                if let Ok(mut detector) = ctx.detector.try_lock()
+                    && detector.on_key_event(kb.vkCode, is_down, Instant::now())
+                {
+                    let _ = ctx.tx.send(SystemEvent::ToggleQuickBar);
                 }
             }
         }

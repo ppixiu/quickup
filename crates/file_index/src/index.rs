@@ -1,20 +1,21 @@
-//! 紧凑内存文件索引引擎（Everything 级低内存设计）
+//! 紧凑内存文件索引引擎（扁平连续数组 + 预小写缓冲 + 中文文件名全拼/首字母索引）
 //!
-//! 绝不在内存中保存完整路径：仅存 `HashMap<FRN, FileNode>` + 连续 UTF-8 文件名池 `name_arena`，
-//! 命中 Top-N 或分页窗口后再沿 `parent_frn` 回溯拼出完整路径。
+//! 绝不在内存中保存完整路径；仅对包含汉字的文件名构建拼音槽，纯英文文件零额外内存开销。
 
 use launcher_protocol::{FileHit, IndexStats, SearchRequest, SearchResponse, SearchScope};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use pinyin::ToPinyin;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Mutex;
 
 const FLAG_DIR: u8 = 0b0000_0001;
+const NO_PINYIN: u32 = u32::MAX;
 const MAX_CACHED_HITS: usize = 4_000;
 
-/// 单个文件/目录的极简内存节点（仅 16 字节有效字段，消除小 `String` 堆分配）
+/// 单个文件/目录的极简内存节点
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FileNode {
     pub parent_frn: u64,
@@ -29,12 +30,23 @@ impl FileNode {
     }
 }
 
-/// 连续扁平扫描条目（紧致数组顺序扫描，彻底消除 HashMap 散列跳转造成的 CPU Cache Miss）
+/// 仅对含汉字的文件名分配的拼音切片索引（指向 `pinyin_arena` 连续字节池）
+#[derive(Debug, Clone, Copy)]
+pub struct PinyinSlot {
+    pub init_off: u32,
+    pub init_len: u16,
+    pub full_off: u32,
+    pub full_len: u16,
+}
+
+/// 连续扁平扫描条目（顺序遍历拉满 CPU 缓存预取）
 #[derive(Debug, Clone, Copy)]
 pub struct FlatEntry {
     pub frn: u64,
     pub lower_off: u32,
     pub lower_len: u16,
+    /// `NO_PINYIN` 表示纯 ASCII 文件名；否则指向 `pinyin_slots` 下标
+    pub pinyin_idx: u32,
     pub flags: u8,
 }
 
@@ -48,20 +60,20 @@ impl FlatEntry {
 /// 单个磁盘卷的紧凑内存索引
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeIndex {
-    /// 卷根前缀（例如 `"C:"` 或降级模式下的基础目录）
     pub root_prefix: String,
-    /// 根目录 FRN（NTFS 通常为 `5`，降级扫描约定为 `0`）
     pub root_frn: u64,
     pub journal_id: u64,
     pub next_usn: i64,
     pub nodes: HashMap<u64, FileNode>,
     pub name_arena: Vec<u8>,
-    /// 供检索热路径顺序扫描的扁平数组（不落盘，加载/建库后毫秒级构建）
     #[serde(skip)]
     pub flat_entries: Vec<FlatEntry>,
-    /// 预计算好的全小写 UTF-8 连续文件名池（查询时零分配、零大小写转换）
     #[serde(skip)]
     pub lower_arena: Vec<u8>,
+    #[serde(skip)]
+    pub pinyin_slots: Vec<PinyinSlot>,
+    #[serde(skip)]
+    pub pinyin_arena: Vec<u8>,
 }
 
 impl VolumeIndex {
@@ -75,65 +87,18 @@ impl VolumeIndex {
             name_arena: Vec::with_capacity(1024 * 64),
             flat_entries: Vec::new(),
             lower_arena: Vec::new(),
+            pinyin_slots: Vec::new(),
+            pinyin_arena: Vec::new(),
         }
     }
 
-    /// 将 `nodes` 压缩为 CPU 缓存友好的连续扁平数组 + 预小写缓冲，使 60 万条全盘检索进入毫秒级
-    pub fn rebuild_flat_cache(&mut self) {
-        self.flat_entries.clear();
-        self.flat_entries.reserve(self.nodes.len());
-        self.lower_arena.clear();
-        self.lower_arena.reserve(self.name_arena.len());
-
-        for (&frn, &node) in &self.nodes {
-            let start = node.name_off as usize;
-            let end = start + node.name_len as usize;
-            let Some(raw) = self.name_arena.get(start..end) else {
-                continue;
-            };
-            let Ok(name) = std::str::from_utf8(raw) else {
-                continue;
-            };
-            if name.is_empty() {
-                continue;
-            }
-            let lower_off = match u32::try_from(self.lower_arena.len()) {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            if name.is_ascii() {
-                for &b in raw {
-                    self.lower_arena.push(b.to_ascii_lowercase());
-                }
-            } else {
-                let lowered = name.to_lowercase();
-                self.lower_arena.extend_from_slice(lowered.as_bytes());
-            }
-            let lower_len = (self.lower_arena.len() - lower_off as usize).min(u16::MAX as usize) as u16;
-            self.flat_entries.push(FlatEntry {
-                frn,
-                lower_off,
-                lower_len,
-                flags: node.flags,
-            });
-        }
-    }
-
-    #[inline]
-    pub fn lower_name_of(&self, entry: FlatEntry) -> &[u8] {
-        let start = entry.lower_off as usize;
-        let end = start + entry.lower_len as usize;
-        self.lower_arena.get(start..end).unwrap_or(&[])
-    }
-
-    /// 新增或更新（含重命名/移动）节点，将 UTF-8 文件名顺序追加至内存池
+    /// 新增或更新节点，将 UTF-8 文件名追加至连续内存池
     pub fn upsert_entry(&mut self, frn: u64, parent_frn: u64, name: &str, is_dir: bool) {
         if name.is_empty() || name.len() > u16::MAX as usize {
             return;
         }
-        let off = match u32::try_from(self.name_arena.len()) {
-            Ok(v) => v,
-            Err(_) => return,
+        let Ok(off) = u32::try_from(self.name_arena.len()) else {
+            return;
         };
         self.name_arena.extend_from_slice(name.as_bytes());
         let flags = if is_dir { FLAG_DIR } else { 0 };
@@ -148,12 +113,106 @@ impl VolumeIndex {
         );
     }
 
-    /// 删除指定 FRN 节点
     pub fn remove_entry(&mut self, frn: u64) {
         self.nodes.remove(&frn);
     }
+}
 
-    /// 从连续内存池中零拷贝读取节点文件名
+impl VolumeIndex {
+    /// 构建连续扁平扫描数组 + 预小写缓冲 + 中文拼音槽（纯英文文件零拼音开销）
+    pub fn rebuild_flat_cache(&mut self) {
+        self.flat_entries.clear();
+        self.flat_entries.reserve(self.nodes.len());
+        self.lower_arena.clear();
+        self.lower_arena.reserve(self.name_arena.len());
+        self.pinyin_slots.clear();
+        self.pinyin_arena.clear();
+
+        let mut init_buf = String::with_capacity(32);
+        let mut full_buf = String::with_capacity(64);
+
+        for (&frn, &node) in &self.nodes {
+            let start = node.name_off as usize;
+            let end = start + node.name_len as usize;
+            let Some(raw) = self.name_arena.get(start..end) else {
+                continue;
+            };
+            let Ok(name) = std::str::from_utf8(raw) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let Ok(lower_off) = u32::try_from(self.lower_arena.len()) else {
+                break;
+            };
+
+            let pinyin_idx = if name.is_ascii() {
+                for &b in raw {
+                    self.lower_arena.push(b.to_ascii_lowercase());
+                }
+                NO_PINYIN
+            } else {
+                let lowered = name.to_lowercase();
+                self.lower_arena.extend_from_slice(lowered.as_bytes());
+                // 仅对包含汉字的文件名构建紧凑全拼/首字母槽，支持中文拼音秒搜
+                init_buf.clear();
+                full_buf.clear();
+                let mut has_han = false;
+                for ch in name.chars() {
+                    if let Some(py) = ch.to_pinyin() {
+                        has_han = true;
+                        let plain = py.plain();
+                        full_buf.push_str(plain);
+                        if let Some(first) = plain.chars().next() {
+                            init_buf.push(first);
+                        }
+                    } else if ch.is_ascii_alphanumeric() {
+                        let lc = ch.to_ascii_lowercase();
+                        full_buf.push(lc);
+                        init_buf.push(lc);
+                    }
+                }
+                if has_han && !init_buf.is_empty() {
+                    if let (Ok(init_off), Ok(slot_idx)) = (
+                        u32::try_from(self.pinyin_arena.len()),
+                        u32::try_from(self.pinyin_slots.len()),
+                    ) {
+                        self.pinyin_arena.extend_from_slice(init_buf.as_bytes());
+                        let init_len = init_buf.len().min(u16::MAX as usize) as u16;
+                        if let Ok(full_off) = u32::try_from(self.pinyin_arena.len()) {
+                            self.pinyin_arena.extend_from_slice(full_buf.as_bytes());
+                            let full_len = full_buf.len().min(u16::MAX as usize) as u16;
+                            self.pinyin_slots.push(PinyinSlot {
+                                init_off,
+                                init_len,
+                                full_off,
+                                full_len,
+                            });
+                            slot_idx
+                        } else {
+                            NO_PINYIN
+                        }
+                    } else {
+                        NO_PINYIN
+                    }
+                } else {
+                    NO_PINYIN
+                }
+            };
+
+            let lower_len = (self.lower_arena.len() - lower_off as usize).min(u16::MAX as usize) as u16;
+            self.flat_entries.push(FlatEntry {
+                frn,
+                lower_off,
+                lower_len,
+                pinyin_idx,
+                flags: node.flags,
+            });
+        }
+    }
+
+    #[inline]
     pub fn name_of(&self, node: FileNode) -> &str {
         let start = node.name_off as usize;
         let end = start + node.name_len as usize;
@@ -163,7 +222,29 @@ impl VolumeIndex {
             .unwrap_or("")
     }
 
-    /// 沿 `parent_frn` 链回溯拼接完整绝对路径（含深度防环保护）
+    #[inline]
+    pub fn lower_name_of(&self, entry: FlatEntry) -> &[u8] {
+        let start = entry.lower_off as usize;
+        let end = start + entry.lower_len as usize;
+        self.lower_arena.get(start..end).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn pinyin_of(&self, entry: FlatEntry) -> Option<(&[u8], &[u8])> {
+        if entry.pinyin_idx == NO_PINYIN {
+            return None;
+        }
+        let slot = *self.pinyin_slots.get(entry.pinyin_idx as usize)?;
+        let init = self
+            .pinyin_arena
+            .get(slot.init_off as usize..slot.init_off as usize + slot.init_len as usize)?;
+        let full = self
+            .pinyin_arena
+            .get(slot.full_off as usize..slot.full_off as usize + slot.full_len as usize)?;
+        Some((init, full))
+    }
+
+    /// 沿 `parent_frn` 链回溯拼接完整绝对路径（含防环保护）
     pub fn resolve_full_path(&self, frn: u64) -> Option<String> {
         let mut segments: Vec<&str> = Vec::with_capacity(8);
         let mut cursor = frn;
@@ -235,7 +316,7 @@ struct LastQueryCache {
     hits: Vec<HitRef>,
 }
 
-/// 跨多卷统一内存索引管理器（含排除规则与独立锁保护的分页缓存，支持只读并发与多核并行检索）
+/// 跨多卷统一内存索引管理器（只读多核并行检索 + 独立锁保护分页缓存）
 #[derive(Default)]
 pub struct MultiVolumeIndex {
     volumes: Vec<VolumeIndex>,
@@ -257,14 +338,11 @@ impl MultiVolumeIndex {
         *self.last_cache.lock().unwrap() = None;
     }
 
-    /// 每完成单个磁盘扫描立即并入内存索引，并构建扁平预小写缓存，避免大盘未扫完前不可用
     pub fn upsert_volume(&mut self, mut vol: VolumeIndex, used_ntfs: bool) {
         vol.rebuild_flat_cache();
-        if let Some(slot) = self
-            .volumes
-            .iter_mut()
-            .find(|v| !v.root_prefix.is_empty() && v.root_prefix.eq_ignore_ascii_case(&vol.root_prefix))
-        {
+        if let Some(slot) = self.volumes.iter_mut().find(|v| {
+            !v.root_prefix.is_empty() && v.root_prefix.eq_ignore_ascii_case(&vol.root_prefix)
+        }) {
             *slot = vol;
         } else {
             self.volumes.push(vol);
@@ -301,8 +379,10 @@ impl MultiVolumeIndex {
             used_ntfs: self.used_ntfs,
         }
     }
+}
 
-    /// 多核并行两阶段检索：只读借用所有卷并行扫描 + 零分配前缀/子串加权 + 最小堆全局 Top-K 归并
+impl MultiVolumeIndex {
+    /// 多核并行极速检索：支持原文子串、中文全拼/首字母直出，及少量命中时的模糊补全
     pub fn search(&self, req: &SearchRequest) -> SearchResponse {
         let parsed = parse_inline_query(&req.query, &req.scope);
         let cache_key = QueryCacheKey {
@@ -311,7 +391,6 @@ impl MultiVolumeIndex {
             dirs_only: parsed.dirs_only,
         };
 
-        // 若与最近一次查询完全一致，直接从分页缓存切片返回，大窗口翻页零重算
         {
             let guard = self.last_cache.lock().unwrap();
             if let Some(cache) = guard.as_ref() {
@@ -323,13 +402,13 @@ impl MultiVolumeIndex {
 
         let query_lower = parsed.text.to_lowercase();
         let query_bytes = query_lower.as_bytes();
+        let is_ascii_query = parsed.text.is_ascii();
         let ascii_probe: Vec<u8> = query_bytes
             .iter()
             .copied()
             .filter(|b| b.is_ascii_alphanumeric())
             .collect();
 
-        // 按卷多核顺序扫描扁平数组（零 HashMap 跳转、零大小写转换、子串直出免跑模糊 DP）
         let per_vol_results: Vec<(u64, Vec<HitRef>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = self
                 .volumes
@@ -376,14 +455,28 @@ impl MultiVolumeIndex {
                             } else if let Some(sub_score) =
                                 score_lower_substring(lower_bytes, query_bytes)
                             {
-                                // 极速通道：预小写字节子串直接命中，跳过 UTF-32 与模糊 DP
                                 strong_hits += 1;
                                 sub_score + if entry.is_dir() { 25 } else { 0 }
+                            } else if is_ascii_query
+                                && !probe_ref.is_empty()
+                                && vol.pinyin_of(entry).is_some()
+                            {
+                                // 中文文件名拼音极速通道（首字母或全拼子串匹配，零堆分配）
+                                let (init, full) = vol.pinyin_of(entry).unwrap();
+                                let py_score = score_lower_substring(init, probe_ref)
+                                    .map(|s| s - 80)
+                                    .or_else(|| {
+                                        score_lower_substring(full, probe_ref).map(|s| s - 140)
+                                    });
+                                let Some(s) = py_score else {
+                                    continue;
+                                };
+                                strong_hits += 1;
+                                s + if entry.is_dir() { 25 } else { 0 }
                             } else if strong_hits < 128
                                 && !probe_ref.is_empty()
                                 && fast_lower_subseq(lower_bytes, probe_ref)
                             {
-                                // 模糊补全通道：仅当子串命中较少时对子序列候选调用 nucleo-matcher
                                 let Some(pat) = &pattern else {
                                     continue;
                                 };
@@ -429,7 +522,6 @@ impl MultiVolumeIndex {
                 .collect()
         });
 
-        // 归并各卷 Top-K 命中
         let mut total_hits: u64 = 0;
         let mut merged: BinaryHeap<Reverse<HitRef>> =
             BinaryHeap::with_capacity(MAX_CACHED_HITS + 1);
@@ -510,7 +602,6 @@ struct ParsedQuery {
     dirs_only: bool,
 }
 
-/// 解析行内过滤语法：`ext:rs`、`ext:pdf,md`、`dir:`
 fn parse_inline_query(raw: &str, scope: &SearchScope) -> ParsedQuery {
     let mut extensions: Vec<String> = scope
         .extensions
@@ -554,7 +645,6 @@ fn matches_any_ext_bytes(lower_name: &[u8], lower_exts: &[String]) -> bool {
     lower_exts.iter().any(|e| e.as_bytes() == ext)
 }
 
-/// 零分配预小写字节子串打分（精确匹配 > 前缀匹配 > 子串匹配，短文件名优先）
 #[inline]
 fn score_lower_substring(hay: &[u8], needle: &[u8]) -> Option<i64> {
     if hay.len() < needle.len() {
@@ -598,27 +688,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn volume_resolves_path_and_paginates_from_cache() {
-        let mut vol = VolumeIndex::new("D:", 5);
-        vol.upsert_entry(10, 5, "Dev", true);
-        vol.upsert_entry(11, 10, "quickup", true);
-        vol.upsert_entry(12, 11, "main.rs", false);
-        vol.upsert_entry(13, 11, "readme.md", false);
-
-        assert_eq!(vol.resolve_full_path(12).as_deref(), Some(r"D:\Dev\quickup\main.rs"));
+    fn supports_chinese_pinyin_initials_and_full_pinyin_on_files() {
+        let mut vol = VolumeIndex::new("D:", 0);
+        vol.upsert_entry(1, 0, "项目计划.docx", false);
+        vol.upsert_entry(2, 0, "我的文档", true);
+        vol.upsert_entry(3, 0, "Cargo.toml", false);
 
         let mut idx = MultiVolumeIndex::default();
-        idx.set_volumes(vec![vol], true);
+        idx.set_volumes(vec![vol], false);
 
-        let resp = idx.search(&SearchRequest {
+        // 首字母匹配中文文件
+        let r1 = idx.search(&SearchRequest {
             req_id: 1,
-            query: "ext:rs main".to_string(),
+            query: "xmjh".to_string(),
             limit: 10,
             offset: 0,
             scope: SearchScope::default(),
         });
-        assert_eq!(resp.items.len(), 1);
-        assert_eq!(resp.items[0].full_path, r"D:\Dev\quickup\main.rs");
+        assert_eq!(r1.items.first().map(|h| h.name.as_str()), Some("项目计划.docx"));
+
+        // 全拼匹配中文目录
+        let r2 = idx.search(&SearchRequest {
+            req_id: 2,
+            query: "wodewendang".to_string(),
+            limit: 10,
+            offset: 0,
+            scope: SearchScope::default(),
+        });
+        assert_eq!(r2.items.first().map(|h| h.name.as_str()), Some("我的文档"));
     }
 
     #[test]
@@ -634,7 +731,7 @@ mod tests {
         idx.set_volumes(vec![c_vol, d_vol], false);
 
         let resp = idx.search(&SearchRequest {
-            req_id: 2,
+            req_id: 3,
             query: "qx".to_string(),
             limit: 5,
             offset: 0,

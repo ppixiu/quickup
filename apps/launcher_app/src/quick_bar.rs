@@ -2,12 +2,15 @@
 //!
 //! 常驻隐藏复用、全局热键秒唤、支持拼音/模糊实时检索、键盘上下导航与回车默认打开。
 
+use crate::icon_cache::{NativeIconCache, global_icon_cache};
+use crate::icons::{render_item_icon, render_keycap};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use launcher_core::engine::{ExecutionEffect, LauncherEngine};
-use launcher_core::{ItemKind, SearchItem};
+use launcher_core::{ItemKind, SearchAction, SearchItem};
 use platform_win::NativeHwnd;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
@@ -39,6 +42,7 @@ pub fn extract_native_hwnd(window: &Window) -> Option<NativeHwnd> {
 
 pub struct QuickBarView {
     engine: Arc<LauncherEngine>,
+    icon_cache: Arc<NativeIconCache>,
     input: Entity<InputState>,
     items: Vec<SearchItem>,
     selected_index: usize,
@@ -76,7 +80,7 @@ impl QuickBarView {
                 // 包括中文输入法上屏在内的任何文本变化，均解除首按清空标记
                 this.armed_clear_on_delete = false;
                 let query = input.read(cx).value().to_string();
-                this.refresh_results(&query, cx);
+                this.refresh_results(&query, false, cx);
             }
             InputEvent::PressEnter { secondary, .. } => {
                 // 仅处理普通 Enter；Ctrl+Enter 已由 capture_key_down 单点拦截处理
@@ -104,6 +108,7 @@ impl QuickBarView {
 
         Self {
             engine,
+            icon_cache: global_icon_cache(),
             input,
             items: initial_items,
             selected_index: 0,
@@ -126,36 +131,36 @@ impl QuickBarView {
     pub fn on_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value().to_string();
         self.armed_clear_on_delete = !query.is_empty();
-        self.refresh_results(&query, cx);
+        self.refresh_results(&query, true, cx);
         self.input.update(cx, |input, cx| {
             input.focus_handle(cx).focus(window, cx);
         });
     }
 
-    /// 两阶段无阻塞刷新：先 0ms 更新本地应用与命令结果，再经 45ms 防抖于后台线程融合全盘文件结果
-    fn refresh_results(&mut self, query: &str, cx: &mut Context<Self>) {
+    /// 单阶段防抖异步刷新：保持当前列表平滑不闪烁，聚合应用+文件结果后一次性原子更新 UI
+    fn refresh_results(&mut self, query: &str, immediate: bool, cx: &mut Context<Self>) {
         self.search_gen = self.search_gen.wrapping_add(1);
         let epoch = self.search_gen;
         let query_owned = query.to_string();
 
-        // 阶段 1：0ms 渲染进程内应用 + 命令（键盘输入零卡顿）
-        self.items = self.engine.search_local_only(&query_owned, None).unwrap_or_default();
-        self.selected_index = 0;
-        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-        cx.notify();
-
-        // 空查询只需展示 Frecency 常用应用，无需发文件检索请求
+        // 空查询仅展示进程内 Frecency 常用应用（<0.2ms），无需异步防抖
         if query_owned.trim().is_empty() {
             self._search_task = None;
+            self.items = self.engine.search_local_only("", None).unwrap_or_default();
+            self.selected_index = 0;
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
             return;
         }
 
-        // 阶段 2：防抖 20ms 后在后台线程池执行全盘文件聚合检索（新任务覆盖自动取消旧任务）
+        // 非空查询不在 0ms 用纯应用列表覆写界面，避免「先闪应用 -> 20ms 后再跳文件」的列表闪烁
         let engine = self.engine.clone();
         self._search_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(20))
-                .await;
+            if !immediate {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+            }
             let merged = cx
                 .background_executor()
                 .spawn(async move { engine.search(&query_owned, None).unwrap_or_default() })
@@ -165,9 +170,8 @@ impl QuickBarView {
                     return;
                 }
                 view.items = merged;
-                if view.selected_index >= view.items.len() {
-                    view.selected_index = 0;
-                }
+                view.selected_index = 0;
+                view.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             });
         }));
@@ -190,6 +194,24 @@ impl QuickBarView {
             return;
         };
         let query = self.input.read(cx).value().to_string();
+
+        // 打开文件/程序涉及 Win32 ShellExecuteW，先立即隐藏窗口再投递至后台线程，杜绝主线程阻塞与重入报错
+        if matches!(
+            item.primary_action,
+            SearchAction::OpenPath(_) | SearchAction::RevealInExplorer(_)
+        ) {
+            self.hide_bar(cx);
+            let engine = self.engine.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = engine.execute_action(&item, &item.primary_action, &query) {
+                        tracing::error!(error = %err, target = %item.title, "后台执行快搜动作失败");
+                    }
+                })
+                .detach();
+            return;
+        }
+
         match self
             .engine
             .execute_action(&item, &item.primary_action, &query)
@@ -233,7 +255,7 @@ impl Render for QuickBarView {
                     this.input.update(cx, |input, cx| {
                         input.set_value("", window, cx);
                     });
-                    this.refresh_results("", cx);
+                    this.refresh_results("", true, cx);
                     cx.stop_propagation();
                 } else if !matches!(key, "up" | "down" | "enter" | "escape") {
                     this.armed_clear_on_delete = false;
@@ -271,13 +293,21 @@ impl Render for QuickBarView {
             .border_color(cx.theme().border)
             .rounded_lg()
             .overflow_hidden()
-            // 顶部搜索输入区域
+            // 顶部搜索输入区域（带品牌搜索前置图标）
             .child(
-                div()
-                    .p_3()
+                h_flex()
+                    .px_3p5()
+                    .py_2p5()
+                    .gap_2p5()
+                    .items_center()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(Input::new(&self.input).large().cleanable(true)),
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(px(18.))
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(div().flex_1().child(Input::new(&self.input).large().cleanable(true))),
             )
             // 中部可滚动虚拟结果列表（支持滚轮 + 键盘选中自动跟随 + 滚动条）
             .child(
@@ -285,13 +315,18 @@ impl Render for QuickBarView {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .p_2()
+                    .px_2()
+                    .py_1p5()
                     .child(if total == 0 {
-                        div()
-                            .p_6()
-                            .text_sm()
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
                             .text_color(cx.theme().muted_foreground)
-                            .child("未找到匹配的应用或命令")
+                            .child(Icon::new(IconName::Search).size(px(26.)).text_color(cx.theme().muted_foreground.opacity(0.45)))
+                            .child(div().text_sm().child("未找到匹配的应用、文件或命令"))
+                            .child(div().text_xs().child("按 Ctrl+Enter 可打开全盘大窗口按分类筛选"))
                             .into_any_element()
                     } else {
                         uniform_list(
@@ -309,27 +344,60 @@ impl Render for QuickBarView {
                     })
                     .vertical_scrollbar(&self.scroll_handle),
             )
-            // 底部快捷键提示栏
+            // 底部按键帽快捷键引导栏
             .child(
                 h_flex()
-                    .px_3()
+                    .px_3p5()
                     .py_2()
+                    .bg(cx.theme().secondary.opacity(0.35))
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .justify_between()
+                    .items_center()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("共 {total} 项结果"))
-                    .child(if self.armed_clear_on_delete {
-                        "Backspace 清空 · Ctrl+Enter 大窗口 · Enter 打开 · Esc 隐藏"
-                    } else {
-                        "↑↓ 选择 · Ctrl+Enter 大窗口 · Enter 打开 · Esc 隐藏"
-                    }),
+                    .child(
+                        h_flex()
+                            .gap_2p5()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(render_keycap(
+                                        if self.armed_clear_on_delete { "Backspace" } else { "↑↓" },
+                                        cx,
+                                    ))
+                                    .child(if self.armed_clear_on_delete { "清空" } else { "选择" }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(render_keycap("Ctrl+↵", cx))
+                                    .child("大窗口"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(render_keycap("↵", cx))
+                                    .child("打开"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(render_keycap("Esc", cx))
+                                    .child("隐藏"),
+                            ),
+                    ),
             )
     }
 }
 
-/// 渲染单行等高搜索结果项（供 `uniform_list` 虚拟化复用）
+/// 渲染单行等高搜索结果项（供 `uniform_list` 虚拟化复用，自动异步叠加可执行文件原生图标）
 fn render_result_row(
     this: &QuickBarView,
     idx: usize,
@@ -345,13 +413,21 @@ fn render_result_row(
         ItemKind::Clipboard => "剪贴板",
     };
 
+    let native_icon = match &item.primary_action {
+        SearchAction::OpenPath(path) | SearchAction::RevealInExplorer(path) => {
+            this.icon_cache.get_or_request(path, cx)
+        }
+        _ => None,
+    };
+
     div()
         .py_0p5()
         .child(
             h_flex()
                 .id(("quick-item", idx))
-                .px_3()
-                .py_2()
+                .pl_1p5()
+                .pr_3()
+                .py_1p5()
                 .rounded_md()
                 .justify_between()
                 .items_center()
@@ -361,9 +437,30 @@ fn render_result_row(
                 } else {
                     cx.theme().transparent
                 })
+                .hover(|s| {
+                    if is_selected {
+                        s
+                    } else {
+                        s.bg(cx.theme().secondary.opacity(0.5))
+                    }
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.execute_index(idx, window, cx);
                 }))
+                // 选中项左侧品牌强调竖条
+                .child(
+                    div()
+                        .w(px(3.))
+                        .h(px(22.))
+                        .mr_2()
+                        .rounded_full()
+                        .bg(if is_selected {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().transparent
+                        }),
+                )
+                .child(render_item_icon(item.kind, &item.title, native_icon, cx))
                 .child(
                     v_flex()
                         .flex_1()
@@ -385,15 +482,21 @@ fn render_result_row(
                         ),
                 )
                 .child(
-                    div()
+                    h_flex()
                         .ml_2()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(cx.theme().secondary)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(badge),
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().secondary)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(badge),
+                        )
+                        .children(is_selected.then(|| render_keycap("↵", cx))),
                 ),
         )
         .into_any_element()

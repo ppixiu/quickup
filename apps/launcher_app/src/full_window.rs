@@ -2,12 +2,16 @@
 //!
 //! 承载 Everything 级全盘文件分页浏览、目录过滤、索引状态展示与一键定位所在目录。
 
+use crate::icon_cache::{NativeIconCache, global_icon_cache};
+use crate::icons::{FileCategory, render_item_icon, render_keycap};
 use crate::quick_bar::extract_native_hwnd;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
+use launcher_core::ItemKind;
 use launcher_core::engine::{FileBackendStatus, LauncherEngine};
 use launcher_protocol::{FileHit, SearchScope};
 use std::path::PathBuf;
@@ -34,11 +38,12 @@ pub fn bind_full_window_keys(cx: &mut App) {
 
 pub struct FullWindowView {
     engine: Arc<LauncherEngine>,
+    icon_cache: Arc<NativeIconCache>,
     input: Entity<InputState>,
     hits: Vec<FileHit>,
     total_hits: u64,
     has_more: bool,
-    dirs_only: bool,
+    category: FileCategory,
     selected_index: usize,
     scroll_handle: UniformListScrollHandle,
     search_gen: u64,
@@ -60,8 +65,9 @@ impl FullWindowView {
     ) -> Self {
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
-                .placeholder("全盘搜索文件（支持 ext:rs、dir: 语法过滤）...");
+                .placeholder("全盘搜索文件（支持中文拼音、ext:rs、dir: 语法过滤）...");
             state.set_value(initial_query.clone(), window, cx);
+            state.focus_handle(cx).focus(window, cx);
             state
         });
 
@@ -88,11 +94,12 @@ impl FullWindowView {
         let backend_status = engine.backend_status();
         let mut view = Self {
             engine,
+            icon_cache: global_icon_cache(),
             input,
             hits: Vec::new(),
             total_hits: 0,
             has_more: false,
-            dirs_only: false,
+            category: FileCategory::All,
             selected_index: 0,
             scroll_handle: UniformListScrollHandle::new(),
             search_gen: 0,
@@ -105,6 +112,13 @@ impl FullWindowView {
         };
         view.run_fresh_query(&initial_query, true, cx);
         view
+    }
+
+    /// 显式聚焦大窗口搜索输入框（首次创建与二次唤醒均调用）
+    pub fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.focus_handle(cx).focus(window, cx);
+        });
     }
 
     /// 从快搜框切换至大窗口时同步带入查询词并立即异步刷新首页结果
@@ -122,10 +136,7 @@ impl FullWindowView {
     }
 
     fn current_scope(&self) -> SearchScope {
-        SearchScope {
-            extensions: Vec::new(),
-            dirs_only: self.dirs_only,
-        }
+        self.category.to_scope()
     }
 
     /// 离主线程异步检索（键入时带 60ms 防抖，切换过滤或首次打开时立即执行）
@@ -215,16 +226,155 @@ impl FullWindowView {
         }));
     }
 
-    fn open_selected(&self, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn open_selected(&self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(hit) = self.hits.get(self.selected_index) {
-            let _ = platform_win::open_with_default_app(&PathBuf::from(&hit.full_path));
+            let path = PathBuf::from(&hit.full_path);
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = platform_win::open_with_default_app(&path);
+                })
+                .detach();
         }
     }
 
-    fn reveal_selected(&self, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn reveal_selected(&self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(hit) = self.hits.get(self.selected_index) {
-            let _ = platform_win::reveal_in_explorer(&PathBuf::from(&hit.full_path));
+            let path = PathBuf::from(&hit.full_path);
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = platform_win::reveal_in_explorer(&path);
+                })
+                .detach();
         }
+    }
+
+    /// 渲染大结果窗左侧分类导航侧边栏
+    fn render_category_sidebar(
+        &self,
+        current_cat: FileCategory,
+        is_offline: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        v_flex()
+            .w(px(188.))
+            .h_full()
+            .flex_shrink_0()
+            .p_3()
+            .gap_1()
+            .bg(cx.theme().secondary.opacity(0.28))
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .justify_between()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .pb_2()
+                            .mb_1()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(15.))
+                                    .text_color(cx.theme().primary),
+                            )
+                            .child(div().text_sm().font_semibold().child("文件分类")),
+                    )
+                    .children(FileCategory::ALL.into_iter().map(|cat| {
+                        let active = cat == current_cat;
+                        let (icon, color) = cat.icon_and_color(cx);
+                        h_flex()
+                            .id(("sidebar-cat", cat as usize))
+                            .px_2p5()
+                            .py_2()
+                            .gap_2p5()
+                            .rounded_md()
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(if active {
+                                cx.theme().accent
+                            } else {
+                                cx.theme().transparent
+                            })
+                            .hover(|s| {
+                                if active {
+                                    s
+                                } else {
+                                    s.bg(cx.theme().secondary.opacity(0.65))
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.category != cat {
+                                    this.category = cat;
+                                    let q = this.input.read(cx).value().to_string();
+                                    this.run_fresh_query(&q, true, cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(16.))
+                                    .rounded_full()
+                                    .bg(if active {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().transparent
+                                    }),
+                            )
+                            .child(Icon::new(icon).size(px(15.)).text_color(color))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(if active {
+                                        cx.theme().foreground
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(cat.label()),
+                            )
+                    })),
+            )
+            // 侧边栏底部：搜索引擎状态卡与快速进入设置入口
+            .child(
+                v_flex()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(if is_offline { rgb(0xf59e0b) } else { rgb(0x10b981) }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .truncate()
+                                    .child(self.backend_status.active_name),
+                            ),
+                    )
+                    .child(
+                        Button::new("sidebar-open-settings")
+                            .small()
+                            .label("引擎与索引设置")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                (this.open_settings_cb)(cx);
+                            })),
+                    ),
+            )
     }
 }
 
@@ -233,17 +383,17 @@ impl Render for FullWindowView {
         let loaded = self.hits.len();
         let total = self.total_hits;
         let has_more = self.has_more;
-        let dirs_only = self.dirs_only;
+        let current_cat = self.category;
         let stats_text = if self.backend_status.active_name == "Everything" {
             "当前引擎：Everything（实时全盘）".to_string()
-        } else if let Some(s) = &self.backend_status.builtin {
-            if s.ready && s.used_ntfs {
-                format!("当前引擎：内置 NTFS（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
-            } else if s.ready {
-                format!("当前引擎：内置全盘目录（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
+        } else if let Some(s) = &self.backend_status.service_builtin {
+            if s.used_ntfs {
+                format!("当前引擎：独立 NTFS 服务（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
             } else {
-                "当前引擎：内置索引构建中...".to_string()
+                format!("当前引擎：独立索引服务（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
             }
+        } else if let Some(s) = &self.backend_status.local_builtin {
+            format!("当前引擎：进程内全盘索引（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
         } else {
             format!("当前引擎：{}", self.backend_status.active_name)
         };
@@ -286,108 +436,140 @@ impl Render for FullWindowView {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            // 顶部搜索与过滤工具栏
+            // 主体双栏布局：左侧分类侧边栏 + 右侧搜索与结果列表
             .child(
                 h_flex()
-                    .p_3()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .items_center()
-                    .child(div().flex_1().child(Input::new(&self.input).cleanable(true)))
-                    .child(
-                        Button::new("toggle-dirs-only")
-                            .small()
-                            .label(if dirs_only { "仅目录 ✓" } else { "仅目录" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dirs_only = !this.dirs_only;
-                                let q = this.input.read(cx).value().to_string();
-                                this.run_fresh_query(&q, true, cx);
-                            })),
-                    )
-                    .children(is_offline.then(|| {
-                        Button::new("goto-index-settings")
-                            .small()
-                            .primary()
-                            .label("前往设置配置索引")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                (this.open_settings_cb)(cx);
-                            }))
-                    }))
-                    .child(
-                        Button::new("refresh-full")
-                            .small()
-                            .label("刷新")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let q = this.input.read(cx).value().to_string();
-                                this.run_fresh_query(&q, true, cx);
-                            })),
-                    ),
-            )
-            // 中部虚拟化文件列表
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
+                    .size_full()
                     .min_h_0()
-                    .p_2()
-                    .child(if let Some(msg) = &self.notice {
-                        div()
-                            .p_6()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(msg.clone())
-                            .into_any_element()
-                    } else if loaded == 0 {
-                        div()
-                            .p_6()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("未匹配到任何文件或目录")
-                            .into_any_element()
-                    } else {
-                        uniform_list(
-                            "full-results",
-                            loaded,
-                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                                range
-                                    .map(|idx| render_hit_row(this, idx, cx))
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.scroll_handle)
-                        .into_any_element()
-                    })
-                    .vertical_scrollbar(&self.scroll_handle),
-            )
-            // 底部状态与分页加载栏
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .justify_between()
-                    .items_center()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if self.searching {
-                        format!("{stats_text} · 检索中...")
-                    } else {
-                        format!("{stats_text} · 已显示 {loaded} / 共 {total} 项")
-                    })
+                    .child(self.render_category_sidebar(current_cat, is_offline, cx))
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .children(has_more.then(|| {
-                                Button::new("load-more-hits")
-                                    .small()
-                                    .label(format!("加载更多 (+{PAGE_SIZE})"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.load_more(cx)))
-                            }))
-                            .child("Enter 打开 · Ctrl+O 定位目录 · Esc 隐藏"),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            // 右侧顶部搜索栏
+                            .child(
+                                h_flex()
+                                    .px_3p5()
+                                    .py_3()
+                                    .gap_2()
+                                    .items_center()
+                                    .bg(cx.theme().secondary.opacity(0.18))
+                                    .border_b_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .size(px(17.))
+                                            .text_color(cx.theme().primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.input).cleanable(true)),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(cx.theme().secondary)
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(current_cat.label()),
+                                    )
+                                    .child(
+                                        Button::new("refresh-full")
+                                            .small()
+                                            .label("刷新")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let q = this.input.read(cx).value().to_string();
+                                                this.run_fresh_query(&q, true, cx);
+                                            })),
+                                    ),
+                            )
+                            // 右侧中部虚拟化文件列表
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .px_2()
+                                    .py_1p5()
+                                    .child(if let Some(msg) = &self.notice {
+                                        v_flex()
+                                            .size_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_2()
+                                            .p_6()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(msg.clone())
+                                            .into_any_element()
+                                    } else if loaded == 0 {
+                                        v_flex()
+                                            .size_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_2()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                Icon::new(IconName::Folder)
+                                                    .size(px(28.))
+                                                    .text_color(cx.theme().muted_foreground.opacity(0.4)),
+                                            )
+                                            .child(div().text_sm().child("当前分类下未匹配到文件或目录"))
+                                            .into_any_element()
+                                    } else {
+                                        uniform_list(
+                                            "full-results",
+                                            loaded,
+                                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                                                range
+                                                    .map(|idx| render_hit_row(this, idx, cx))
+                                                    .collect::<Vec<_>>()
+                                            }),
+                                        )
+                                        .size_full()
+                                        .track_scroll(&self.scroll_handle)
+                                        .into_any_element()
+                                    })
+                                    .vertical_scrollbar(&self.scroll_handle),
+                            )
+                            // 右侧底部状态与分页加载栏
+                            .child(
+                                h_flex()
+                                    .px_3p5()
+                                    .py_2()
+                                    .bg(cx.theme().secondary.opacity(0.32))
+                                    .border_t_1()
+                                    .border_color(cx.theme().border)
+                                    .justify_between()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if self.searching {
+                                        format!("{stats_text} · 检索中...")
+                                    } else {
+                                        format!("{stats_text} · 已显示 {loaded} / 共 {total} 项")
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .gap_2p5()
+                                            .items_center()
+                                            .children(has_more.then(|| {
+                                                Button::new("load-more-hits")
+                                                    .small()
+                                                    .label(format!("加载更多 (+{PAGE_SIZE})"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.load_more(cx)
+                                                    }))
+                                            }))
+                                            .child(h_flex().gap_1().items_center().child(render_keycap("↵", cx)).child("打开"))
+                                            .child(h_flex().gap_1().items_center().child(render_keycap("Ctrl+O", cx)).child("定位"))
+                                            .child(h_flex().gap_1().items_center().child(render_keycap("Esc", cx)).child("隐藏")),
+                                    ),
+                            ),
                     ),
             )
     }
@@ -402,13 +584,19 @@ fn render_hit_row(
     let is_selected = idx == this.selected_index;
     let path_for_open = PathBuf::from(&hit.full_path);
     let path_for_reveal = path_for_open.clone();
+    let native_icon = if hit.is_dir {
+        None
+    } else {
+        this.icon_cache.get_or_request(&path_for_open, cx)
+    };
 
     div()
         .py_0p5()
         .child(
             h_flex()
                 .id(("full-hit", idx))
-                .px_3()
+                .pl_1p5()
+                .pr_3()
                 .py_1p5()
                 .rounded_md()
                 .justify_between()
@@ -419,11 +607,45 @@ fn render_hit_row(
                 } else {
                     cx.theme().transparent
                 })
+                .hover(|s| {
+                    if is_selected {
+                        s
+                    } else {
+                        s.bg(cx.theme().secondary.opacity(0.5))
+                    }
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_index = idx;
-                    let _ = platform_win::open_with_default_app(&path_for_open);
+                    let target = path_for_open.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = platform_win::open_with_default_app(&target);
+                        })
+                        .detach();
                     cx.notify();
                 }))
+                .child(
+                    div()
+                        .w(px(3.))
+                        .h(px(22.))
+                        .mr_2()
+                        .rounded_full()
+                        .bg(if is_selected {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().transparent
+                        }),
+                )
+                .child(render_item_icon(
+                    if hit.is_dir {
+                        ItemKind::Directory
+                    } else {
+                        ItemKind::File
+                    },
+                    &hit.name,
+                    native_icon,
+                    cx,
+                ))
                 .child(
                     v_flex()
                         .flex_1()
@@ -462,8 +684,13 @@ fn render_hit_row(
                             Button::new(("reveal-hit", idx))
                                 .small()
                                 .label("定位")
-                                .on_click(move |_, _, _| {
-                                    let _ = platform_win::reveal_in_explorer(&path_for_reveal);
+                                .on_click(move |_, _, cx| {
+                                    let target = path_for_reveal.clone();
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            let _ = platform_win::reveal_in_explorer(&target);
+                                        })
+                                        .detach();
                                 }),
                         ),
                 ),

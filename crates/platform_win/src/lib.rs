@@ -3,20 +3,26 @@
 //! 统一收口 Win32 窗口置顶/强聚焦、Shell 默认打开/定位、本机应用扫描与独立热键/托盘消息线程。
 
 pub mod apps;
+pub mod dialog;
 pub mod everything;
 pub mod hotkey;
+pub mod icon_extract;
 pub mod shell;
 pub mod system_thread;
 pub mod window;
 
 pub use apps::{DiscoveredApp, scan_installed_apps};
+pub use dialog::{pick_exe_file_dialog, pick_folder_dialog};
 pub use everything::{
     EverythingHit, EverythingSearchResult, EverythingStatus, detect_everything_exe,
     query_everything, query_everything_status,
 };
-pub use hotkey::{DoubleTapModifier, HotkeyBinding, parse_hotkey_binding};
+pub use hotkey::{
+    DoubleTapModifier, HotkeyBinding, HotkeyConflict, check_hotkey_conflict, parse_hotkey_binding,
+};
+pub use icon_extract::{ExtractedIcon, extract_file_icon, should_extract_native_icon};
 pub use shell::{launch_elevated, open_with_default_app, reveal_in_explorer};
-pub use system_thread::{SystemThreadHandle, spawn_system_thread};
+pub use system_thread::{HotkeyRecordEvent, SystemThreadHandle, spawn_system_thread};
 pub use window::{
     configure_quick_bar_window, force_foreground, hide_window, is_window_visible,
     show_and_focus_window, show_normal_and_focus,

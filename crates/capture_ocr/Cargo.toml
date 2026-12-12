@@ -7,8 +7,3 @@ edition.workspace = true
 anyhow.workspace = true
 image.workspace = true
 serde.workspace = true
-tracing.workspace = true
-xcap.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows.workspace = true

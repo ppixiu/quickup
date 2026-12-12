@@ -38,7 +38,16 @@ pub fn build_volumes_streaming(
         return (true, ntfs_watchers);
     }
 
-    tracing::info!("未获取 NTFS 卷句柄，启用普通权限多线程按盘流式全盘扫描");
+    scan_normal_drives_streaming(custom_dirs, index);
+    (false, Vec::new())
+}
+
+/// 纯普通权限多线程按盘流式全盘扫描（专供主程序进程内使用，绝不尝试打开需提权的卷句柄）
+pub fn scan_normal_drives_streaming(
+    custom_dirs: &[String],
+    index: &Arc<RwLock<MultiVolumeIndex>>,
+) {
+    tracing::info!("启用普通权限多线程按盘流式全盘扫描");
     let custom_roots: Vec<PathBuf> = custom_dirs
         .iter()
         .map(|s| PathBuf::from(s.trim()))
@@ -59,7 +68,7 @@ pub fn build_volumes_streaming(
             .write()
             .expect("索引写锁异常")
             .set_volumes(vec![vol], false);
-        return (false, Vec::new());
+        return;
     }
 
     #[cfg(windows)]
@@ -91,8 +100,6 @@ pub fn build_volumes_streaming(
             });
         }
     });
-
-    (false, Vec::new())
 }
 
 fn walk_dir_fast(

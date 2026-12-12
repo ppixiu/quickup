@@ -4,7 +4,10 @@
 //! 管理无边框快搜框（`QuickBar`）与设置窗口（`SettingsWindow`）。
 
 mod full_window;
+mod icon_cache;
+mod icons;
 mod quick_bar;
+mod settings_pages;
 mod settings_window;
 
 use anyhow::Result;
@@ -54,7 +57,7 @@ fn main() -> Result<()> {
     let engine_for_shutdown = engine.clone();
     gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             bind_quick_bar_keys(cx);
@@ -133,13 +136,20 @@ fn main() -> Result<()> {
                         }
                         let eng = open_full_engine.clone();
                         let st_cb = open_full_settings_cb.clone();
-                        // 串行 await 首次窗口创建完成再消费后续事件，根治首次双大窗口竞态
+                        // 串行 await 首次窗口创建完成并强制激活聚焦输入框，根治首次双大窗与未聚焦问题
                         let task = cx.update(|cx| create_full_window_task(eng, query, st_cb, cx));
                         if let Ok((handle, view)) = task.await {
                             let hwnd = handle
-                                .update(cx, |_, window, _| quick_bar::extract_native_hwnd(window))
+                                .update(cx, |_, window, cx| {
+                                    window.activate_window();
+                                    view.update(cx, |v, cx| v.focus_input(window, cx));
+                                    quick_bar::extract_native_hwnd(window)
+                                })
                                 .ok()
                                 .flatten();
+                            if let Some(h) = hwnd {
+                                let _ = platform_win::show_normal_and_focus(h);
+                            }
                             *open_full_slot.borrow_mut() = Some((handle, view, hwnd));
                         }
                     }
@@ -235,13 +245,13 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// 创建单实例设置窗口的异步任务
+/// 创建单实例设置窗口的异步任务（侧边栏双栏布局采用更宽敞的 780x560 默认尺寸）
 fn create_settings_window_task(
     engine: Arc<LauncherEngine>,
     sys_handle: platform_win::SystemThreadHandle,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<SettingsView>)>> {
-    let bounds = Bounds::centered(None, size(px(620.), px(640.)), cx);
+    let bounds = Bounds::centered(None, size(px(780.), px(560.)), cx);
     gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -252,14 +262,14 @@ fn create_settings_window_task(
     )
 }
 
-/// 创建单实例大结果浏览窗口的异步任务
+/// 创建单实例大结果浏览窗口的异步任务（左侧分类侧边栏 + 右侧列表采用 1040x660 尺寸）
 fn create_full_window_task(
     engine: Arc<LauncherEngine>,
     initial_query: String,
     open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<FullWindowView>)>> {
-    let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
+    let bounds = Bounds::centered(None, size(px(1040.), px(660.)), cx);
     gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

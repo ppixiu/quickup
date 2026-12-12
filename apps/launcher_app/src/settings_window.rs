@@ -1,39 +1,96 @@
 //! QuickUp 偏好设置窗口（`SettingsWindow`）
 //!
-//! 支持交互式快捷键录制（组合键与连续两次 Ctrl/Alt/Shift）、实时热生效与隐藏复用。
+//! 采用左侧四分页侧边栏 + 右侧可视化配置控件布局，支持防误触底层快捷键录制、
+//! Win32 系统全局快捷键冲突探测、原生文件/目录选择及标签芯片管理。
 
 use crate::quick_bar::extract_native_hwnd;
+use crate::settings_pages::{
+    render_engine_page, render_general_page, render_rules_page, render_storage_page,
+};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use launcher_core::config::FileSearchBackendMode;
 use launcher_core::engine::{FileBackendStatus, LauncherEngine};
-use platform_win::{DoubleTapModifier, SystemThreadHandle, parse_hotkey_binding};
+use platform_win::{HotkeyConflict, HotkeyRecordEvent, SystemThreadHandle, parse_hotkey_binding};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const RECORDER_DOUBLE_TAP_MS: u64 = 450;
+/// 设置窗口左侧侧边栏导航分页
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    General,
+    SearchEngine,
+    IndexRules,
+    Storage,
+}
+
+impl SettingsTab {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::General,
+        Self::SearchEngine,
+        Self::IndexRules,
+        Self::Storage,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::General => "常规与快捷键",
+            Self::SearchEngine => "文件搜索引擎",
+            Self::IndexRules => "索引与排除规则",
+            Self::Storage => "存储与运行信息",
+        }
+    }
+
+    pub(crate) fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "调整快搜展示条数、中文拼音开关与全局唤醒快捷键",
+            Self::SearchEngine => "配置 Everything 与内置全盘索引路由策略及服务运维",
+            Self::IndexRules => "通过可视化目录与标签芯片管理扫描范围和排除规则",
+            Self::Storage => "查看运行模式并快速打开配置、数据库与运行日志目录",
+        }
+    }
+
+    pub(crate) fn icon(self) -> IconName {
+        match self {
+            Self::General => IconName::Settings,
+            Self::SearchEngine => IconName::Search,
+            Self::IndexRules => IconName::FileCode,
+            Self::Storage => IconName::Folder,
+        }
+    }
+}
 
 pub struct SettingsView {
-    engine: Arc<LauncherEngine>,
+    pub(crate) engine: Arc<LauncherEngine>,
     sys_handle: SystemThreadHandle,
-    limit_input: Entity<InputState>,
-    everything_path_input: Entity<InputState>,
-    index_dirs_input: Entity<InputState>,
-    exclude_dirs_input: Entity<InputState>,
-    exclude_exts_input: Entity<InputState>,
-    backend_mode: FileSearchBackendMode,
-    backend_status: FileBackendStatus,
-    recorded_hotkey: String,
-    recording: bool,
-    recorder_hint: Option<SharedString>,
-    recorder_focus: FocusHandle,
-    held_modifier: Option<DoubleTapModifier>,
-    modifier_interrupted: bool,
-    last_modifier_tap: Option<(DoubleTapModifier, Instant)>,
+    active_tab: SettingsTab,
+    // 常规与快捷键结构化状态
+    pub(crate) quick_limit: usize,
+    pub(crate) silent_tray_start: bool,
+    pub(crate) enable_pinyin: bool,
+    pub(crate) recorded_hotkey: String,
+    pub(crate) recording: bool,
+    pub(crate) recorder_hint: Option<SharedString>,
+    pub(crate) hotkey_conflict: HotkeyConflict,
+    pub(crate) hotkey_verified_clean: bool,
+    _record_task: Option<Task<()>>,
+    // 搜索引擎与规则可视化状态
+    pub(crate) backend_mode: FileSearchBackendMode,
+    pub(crate) backend_status: FileBackendStatus,
+    pub(crate) everything_path_input: Entity<InputState>,
+    pub(crate) index_dirs: Vec<String>,
+    pub(crate) exclude_dirs: Vec<String>,
+    pub(crate) exclude_exts: Vec<String>,
+    pub(crate) new_exclude_dir_input: Entity<InputState>,
+    pub(crate) new_exclude_ext_input: Entity<InputState>,
+    // 底部提示与订阅句柄
     status_msg: Option<SharedString>,
+    status_is_error: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl SettingsView {
@@ -44,42 +101,43 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let cfg = engine.config_snapshot();
-        let limit_text = cfg.search.quick_limit.to_string();
-        let everything_path_text = cfg.search.everything_exe_path.clone();
-        let index_dirs_text = cfg.search.index_dirs.join("; ");
-        let exclude_dirs_text = cfg.search.exclude_dirs.join(", ");
-        let exclude_exts_text = cfg.search.exclude_extensions.join(", ");
+        let ev_path = cfg.search.everything_exe_path.clone();
 
-        let limit_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("例如 12");
-            state.set_value(limit_text, window, cx);
-            state
-        });
         let everything_path_input = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
-                .placeholder("留空自动探测 Everything.exe，或手动填完整路径");
-            state.set_value(everything_path_text, window, cx);
+                .placeholder("留空自动探测，或点右侧“浏览”选择 Everything.exe");
+            state.set_value(ev_path, window, cx);
             state
         });
-        let index_dirs_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .placeholder("降级目录模式扫描路径（分号分隔，如 D:\\Dev; E:\\Docs，留空用默认目录）");
-            state.set_value(index_dirs_text, window, cx);
-            state
+        let new_exclude_dir_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入目录关键词后按回车添加（如 node_modules）")
         });
-        let exclude_dirs_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("如 $Recycle.Bin, node_modules, .git");
-            state.set_value(exclude_dirs_text, window, cx);
-            state
-        });
-        let exclude_exts_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("如 tmp, log");
-            state.set_value(exclude_exts_text, window, cx);
-            state
+        let new_exclude_ext_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入后缀名后按回车添加（如 tmp、bak）")
         });
 
-        // 拦截关闭按钮转为异步隐藏复用，避免重复销毁窗口触发 Win32 OLE 注销警告
-        window.on_window_should_close(cx, |window, _| {
+        let dir_sub = cx.subscribe_in(&new_exclude_dir_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.add_exclude_dir_from_input(window, cx);
+            }
+        });
+        let ext_sub = cx.subscribe_in(&new_exclude_ext_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.add_exclude_ext_from_input(window, cx);
+            }
+        });
+
+        // 窗口失焦时自动结束底层快捷键录制，杜绝键盘捕获状态残留
+        let active_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.recording {
+                this.cancel_recording(cx);
+            }
+        });
+
+        // 拦截关闭按钮改为隐藏复用，并确保先退出录制态恢复全局热键
+        let sys_for_close = sys_handle.clone();
+        window.on_window_should_close(cx, move |window, _| {
+            sys_for_close.end_hotkey_recording();
             if let Some(h) = extract_native_hwnd(window) {
                 let _ = platform_win::hide_window(h);
             }
@@ -90,189 +148,271 @@ impl SettingsView {
         Self {
             engine,
             sys_handle,
-            limit_input,
-            everything_path_input,
-            index_dirs_input,
-            exclude_dirs_input,
-            exclude_exts_input,
-            backend_mode: cfg.search.file_search_backend,
-            backend_status,
+            active_tab: SettingsTab::General,
+            quick_limit: cfg.search.quick_limit.clamp(1, 50),
+            silent_tray_start: cfg.general.silent_tray_start,
+            enable_pinyin: cfg.search.enable_pinyin,
             recorded_hotkey: cfg.hotkeys.quick_bar,
             recording: false,
             recorder_hint: None,
-            recorder_focus: cx.focus_handle(),
-            held_modifier: None,
-            modifier_interrupted: false,
-            last_modifier_tap: None,
+            hotkey_conflict: HotkeyConflict::None,
+            hotkey_verified_clean: false,
+            _record_task: None,
+            backend_mode: cfg.search.file_search_backend,
+            backend_status,
+            everything_path_input,
+            index_dirs: cfg.search.index_dirs,
+            exclude_dirs: cfg.search.exclude_dirs,
+            exclude_exts: cfg.search.exclude_extensions,
+            new_exclude_dir_input,
+            new_exclude_ext_input,
             status_msg: None,
+            status_is_error: false,
+            _subscriptions: vec![dir_sub, ext_sub, active_sub],
         }
     }
 
-    fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.recording = true;
-        self.held_modifier = None;
-        self.modifier_interrupted = false;
-        self.last_modifier_tap = None;
-        self.recorder_hint = Some("请按下组合键，或连续按两次 Ctrl / Alt / Shift（Esc 取消）".into());
-        self.recorder_focus.focus(window, cx);
-        cx.notify();
-    }
-
-    fn cancel_recording(&mut self, cx: &mut Context<Self>) {
-        self.recording = false;
-        self.held_modifier = None;
-        self.last_modifier_tap = None;
-        self.recorder_hint = None;
-        cx.notify();
-    }
-
-    /// 录制态消费按键按下事件（处理组合键与 Esc 取消）
-    fn handle_record_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if !self.recording || event.is_held {
-            return;
-        }
-        let ks = &event.keystroke;
-        if ks.key == "escape" && ks.modifiers == Modifiers::none() {
+    /// 进入底层钩子录制模式：暂停自身热键、阻止触发系统/第三方快捷键并异步接收冲突探测结果
+    pub(crate) fn start_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording {
             self.cancel_recording(cx);
             return;
         }
+        self.recording = true;
+        self.hotkey_verified_clean = false;
+        self.recorder_hint = Some(
+            "正在录制：请直接按下组合键，或连续按两次 Ctrl / Alt / Shift（按 Esc 取消）".into(),
+        );
+        cx.notify();
 
-        // 一旦有主键按下，立即打断“纯双击修饰键”计数
-        self.modifier_interrupted = true;
-        self.last_modifier_tap = None;
+        let rx = self.sys_handle.begin_hotkey_recording();
+        self._record_task = Some(cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv_async().await {
+                let done = matches!(
+                    ev,
+                    HotkeyRecordEvent::Cancelled | HotkeyRecordEvent::Captured { .. }
+                );
+                let _ = this.update(cx, |view, cx| match ev {
+                    HotkeyRecordEvent::Hint(msg) => {
+                        view.recorder_hint = Some(msg.into());
+                        cx.notify();
+                    }
+                    HotkeyRecordEvent::Cancelled => {
+                        view.recording = false;
+                        view.recorder_hint = None;
+                        cx.notify();
+                    }
+                    HotkeyRecordEvent::Captured { spec, conflict } => {
+                        view.recording = false;
+                        view.recorder_hint = None;
+                        view.apply_candidate_hotkey(spec, conflict, cx);
+                    }
+                });
+                if done {
+                    break;
+                }
+            }
+        }));
+    }
 
-        let Some(key_label) = normalize_recorded_key(&ks.key) else {
-            return;
-        };
-        let is_fn_key = key_label.starts_with('F') && key_label.len() >= 2;
-        if !is_fn_key && ks.modifiers == Modifiers::none() {
-            self.recorder_hint = Some("请搭配 Ctrl / Alt / Shift / Win，或双击修饰键".into());
-            cx.notify();
-            return;
+    pub(crate) fn cancel_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording {
+            self.sys_handle.end_hotkey_recording();
         }
+        self.recording = false;
+        self.recorder_hint = None;
+        self._record_task = None;
+        cx.notify();
+    }
+}
 
-        let mut parts = Vec::new();
-        if ks.modifiers.control {
-            parts.push("Ctrl");
+impl SettingsView {
+    /// 应用录制或预设的快捷键，并根据探测结果展示冲突告警或可用提示
+    fn apply_candidate_hotkey(
+        &mut self,
+        spec: String,
+        conflict: HotkeyConflict,
+        cx: &mut Context<Self>,
+    ) {
+        self.recorded_hotkey = spec.clone();
+        self.hotkey_conflict = conflict.clone();
+        if let Some(warn) = conflict.message(&spec) {
+            self.hotkey_verified_clean = false;
+            self.status_is_error = true;
+            self.status_msg = Some(warn.into());
+        } else {
+            self.hotkey_verified_clean = true;
+            self.status_is_error = false;
+            self.status_msg = Some(format!("快捷键 {spec} 可用，点击“保存设置”后立即生效").into());
         }
-        if ks.modifiers.alt {
-            parts.push("Alt");
-        }
-        if ks.modifiers.shift {
-            parts.push("Shift");
-        }
-        if ks.modifiers.platform {
-            parts.push("Win");
-        }
-        parts.push(key_label.as_str());
-        let formatted = parts.join("+");
+        cx.notify();
+    }
 
-        if parse_hotkey_binding(&formatted).is_ok() {
-            self.recorded_hotkey = formatted;
-            self.recording = false;
-            self.recorder_hint = None;
-            self.status_msg = Some("已录制新快捷键，点击“保存设置”后立即生效".into());
+    /// 点击快捷预设快捷键按钮，后台精准探测冲突后再应用
+    pub(crate) fn select_preset_hotkey(&mut self, spec: &'static str, cx: &mut Context<Self>) {
+        self.cancel_recording(cx);
+        let sys = self.sys_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let conflict = cx
+                .background_executor()
+                .spawn(async move { sys.probe_hotkey_conflict(spec) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.apply_candidate_hotkey(spec.to_string(), conflict, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 弹出原生文件选择框定位 `Everything.exe`
+    pub(crate) fn browse_everything_exe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.everything_path_input.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async { platform_win::pick_exe_file_dialog("选择 Everything.exe") })
+                .await;
+            if let Some(path) = picked {
+                let text = path.display().to_string();
+                let _ = cx.update(|window, cx| {
+                    input.update(cx, |state, cx| state.set_value(text, window, cx));
+                });
+                let _ = this.update(cx, |view, cx| {
+                    view.status_is_error = false;
+                    view.status_msg = Some("已选择 Everything.exe 路径，请点击“保存设置”".into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 自动探测本机 `Everything.exe` 安装位置并回填输入框
+    pub(crate) fn auto_detect_everything(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(found) = platform_win::detect_everything_exe("") {
+            let text = found.display().to_string();
+            self.everything_path_input
+                .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+            self.status_is_error = false;
+            self.status_msg = Some(format!("已自动探测到：{text}").into());
+        } else {
+            self.status_is_error = true;
+            self.status_msg = Some("未在常见目录找到 Everything.exe，请点击“浏览”手动指定".into());
+        }
+        cx.notify();
+    }
+
+    /// 弹出原生文件夹选择框新增自定义扫描目录
+    pub(crate) fn browse_add_index_dir(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async { platform_win::pick_folder_dialog("选择要加入索引的目录") })
+                .await;
+            if let Some(path) = picked {
+                let dir_str = path.display().to_string();
+                let _ = this.update(cx, |view, cx| {
+                    if !view.index_dirs.iter().any(|d| d.eq_ignore_ascii_case(&dir_str)) {
+                        view.index_dirs.push(dir_str);
+                        view.status_is_error = false;
+                        view.status_msg = Some("已添加扫描目录，点击“保存设置”后触发重建".into());
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn add_exclude_dir_tag(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let tag = raw.trim().to_string();
+        if !tag.is_empty() && !self.exclude_dirs.iter().any(|d| d.eq_ignore_ascii_case(&tag)) {
+            self.exclude_dirs.push(tag);
             cx.notify();
         }
     }
 
-    /// 录制态消费修饰键变化事件（识别连续两次 Ctrl / Alt / Shift）
-    fn handle_record_modifiers(&mut self, event: &ModifiersChangedEvent, cx: &mut Context<Self>) {
-        if !self.recording {
-            return;
-        }
-        let m = event.modifiers;
-        let active_count = [m.control, m.alt, m.shift, m.platform]
-            .into_iter()
-            .filter(|&v| v)
-            .count();
+    pub(crate) fn add_exclude_dir_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let val = self.new_exclude_dir_input.read(cx).value().to_string();
+        self.add_exclude_dir_tag(&val, cx);
+        self.new_exclude_dir_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+    }
 
-        if active_count == 1 && !m.platform {
-            let single = if m.control {
-                DoubleTapModifier::Ctrl
-            } else if m.alt {
-                DoubleTapModifier::Alt
-            } else {
-                DoubleTapModifier::Shift
-            };
-            self.held_modifier = Some(single);
-            self.modifier_interrupted = false;
-        } else if active_count == 0 {
-            if let Some(released) = self.held_modifier.take() {
-                if !self.modifier_interrupted {
-                    let now = Instant::now();
-                    if let Some((prev, at)) = self.last_modifier_tap {
-                        if prev == released
-                            && now.duration_since(at) <= Duration::from_millis(RECORDER_DOUBLE_TAP_MS)
-                        {
-                            self.recorded_hotkey = released.display_name().to_string();
-                            self.recording = false;
-                            self.last_modifier_tap = None;
-                            self.recorder_hint = None;
-                            self.status_msg =
-                                Some("已录制双击修饰键，点击“保存设置”后立即生效".into());
-                            cx.notify();
-                            return;
-                        }
-                    }
-                    self.last_modifier_tap = Some((released, now));
-                    self.recorder_hint = Some(
-                        format!("再按一次 {} 确认 {}", released.display_name().split('+').next().unwrap_or(""), released.display_name()).into(),
-                    );
-                    cx.notify();
-                }
-            }
-        } else {
-            self.held_modifier = None;
+    pub(crate) fn add_exclude_ext_tag(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let tag = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !tag.is_empty() && !self.exclude_exts.iter().any(|e| e == &tag) {
+            self.exclude_exts.push(tag);
+            cx.notify();
         }
+    }
+
+    pub(crate) fn add_exclude_ext_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let val = self.new_exclude_ext_input.read(cx).value().to_string();
+        self.add_exclude_ext_tag(&val, cx);
+        self.new_exclude_ext_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
     }
 }
 
 impl SettingsView {
     fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let limit_raw = self.limit_input.read(cx).value().trim().to_string();
-        let Ok(limit) = limit_raw.parse::<usize>() else {
-            self.status_msg = Some("快搜条数上限必须为正整数".into());
-            cx.notify();
-            return;
-        };
-        if limit == 0 || limit > 100 {
-            self.status_msg = Some("快搜条数上限建议在 1 ~ 100 之间".into());
+        self.cancel_recording(cx);
+
+        if let Err(err) = parse_hotkey_binding(&self.recorded_hotkey) {
+            self.status_is_error = true;
+            self.status_msg = Some(format!("快捷键格式无效: {err}").into());
             cx.notify();
             return;
         }
-        if let Err(err) = parse_hotkey_binding(&self.recorded_hotkey) {
-            self.status_msg = Some(format!("快捷键格式无效: {err}").into());
+        // 阻止直接保存已探测出系统/第三方冲突的快捷键，引导用户更换
+        if let Some(conflict_msg) = self.hotkey_conflict.message(&self.recorded_hotkey) {
+            self.status_is_error = true;
+            self.status_msg = Some(format!("无法保存：{conflict_msg}").into());
             cx.notify();
             return;
         }
 
         let mut next = self.engine.config_snapshot();
+        next.general.silent_tray_start = self.silent_tray_start;
+        next.search.enable_pinyin = self.enable_pinyin;
         next.search.file_search_backend = self.backend_mode;
-        next.search.everything_exe_path = self.everything_path_input.read(cx).value().trim().to_string();
-        next.search.quick_limit = limit;
-        next.search.index_dirs = split_list(&self.index_dirs_input.read(cx).value(), &[';', '\n']);
-        next.search.exclude_dirs = split_list(&self.exclude_dirs_input.read(cx).value(), &[',', ';']);
-        next.search.exclude_extensions =
-            split_list(&self.exclude_exts_input.read(cx).value(), &[',', ';']);
+        next.search.everything_exe_path =
+            self.everything_path_input.read(cx).value().trim().to_string();
+        next.search.quick_limit = self.quick_limit.clamp(1, 50);
+        next.search.index_dirs = self.index_dirs.clone();
+        next.search.exclude_dirs = self.exclude_dirs.clone();
+        next.search.exclude_extensions = self.exclude_exts.clone();
         next.hotkeys.quick_bar = self.recorded_hotkey.clone();
 
         if let Err(err) = self.engine.update_config(next) {
+            self.status_is_error = true;
             self.status_msg = Some(format!("保存配置失败: {err}").into());
             cx.notify();
             return;
         }
         self.backend_status = self.engine.backend_status();
         if let Err(err) = self.sys_handle.update_quick_bar_hotkey(&self.recorded_hotkey) {
+            self.status_is_error = true;
             self.status_msg = Some(format!("配置已保存，但热更新快捷键失败: {err}").into());
         } else {
-            self.status_msg =
-                Some(format!("设置已保存（快捷键 {} 与引擎配置已生效）", self.recorded_hotkey).into());
+            self.status_is_error = false;
+            self.status_msg = Some(
+                format!("设置已保存（快捷键 {} 与各项配置已生效）", self.recorded_hotkey).into(),
+            );
         }
         cx.notify();
     }
 
-    fn refresh_index_stats(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_index_stats(&mut self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
             let status = cx
@@ -287,14 +427,15 @@ impl SettingsView {
         .detach();
     }
 
-    /// 异步执行后台服务启停/提权操作，杜绝在 `on_click` 同步调用 `ShellExecuteW` 或 `sleep` 触发 GPUI 窗口重入报错
-    fn run_backend_action(
+    /// 异步执行后台服务启停/提权操作，杜绝回调内同步 ShellExecuteW 重入
+    pub(crate) fn run_backend_action(
         &mut self,
         pending_msg: &'static str,
         success_msg: &'static str,
         action: impl FnOnce(Arc<LauncherEngine>) -> anyhow::Result<()> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.status_is_error = false;
         self.status_msg = Some(pending_msg.into());
         cx.notify();
         let engine = self.engine.clone();
@@ -310,10 +451,16 @@ impl SettingsView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.backend_status = status;
-                view.status_msg = Some(match res {
-                    Ok(()) => success_msg.into(),
-                    Err(err) => format!("{err}").into(),
-                });
+                match res {
+                    Ok(()) => {
+                        view.status_is_error = false;
+                        view.status_msg = Some(success_msg.into());
+                    }
+                    Err(err) => {
+                        view.status_is_error = true;
+                        view.status_msg = Some(format!("{err}").into());
+                    }
+                }
                 cx.notify();
             });
         })
@@ -321,275 +468,197 @@ impl SettingsView {
     }
 }
 
-fn split_list(raw: &str, seps: &[char]) -> Vec<String> {
-    raw.split(seps)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
+impl SettingsView {
+    /// 渲染左侧导航侧边栏（带品牌头、分页高亮指示条与运行模式徽标）
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode_badge = if self.engine.paths().is_portable { "便携模式" } else { "标准模式" };
+        let active_tab = self.active_tab;
 
-/// 将 GPUI `Keystroke::key` 规范化为配置展示名称
-fn normalize_recorded_key(key: &str) -> Option<String> {
-    let lower = key.trim().to_ascii_lowercase();
-    let label = match lower.as_str() {
-        "space" | " " => "Space".to_string(),
-        "tab" => "Tab".to_string(),
-        "enter" => "Enter".to_string(),
-        k if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) => k.to_ascii_uppercase(),
-        k if k.starts_with('f') && k[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)) => {
-            k.to_ascii_uppercase()
-        }
-        _ => return None,
-    };
-    Some(label)
+        v_flex()
+            .w(px(200.))
+            .h_full()
+            .flex_shrink_0()
+            .p_3()
+            .gap_1()
+            .bg(cx.theme().secondary.opacity(0.28))
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .justify_between()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .pb_3()
+                            .mb_1()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .size(px(26.))
+                                    .rounded_md()
+                                    .bg(cx.theme().primary.opacity(0.15))
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(IconName::Settings).size(px(15.)).text_color(cx.theme().primary)),
+                            )
+                            .child(
+                                v_flex()
+                                    .child(div().text_sm().font_semibold().child("QuickUp"))
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("偏好设置")),
+                            ),
+                    )
+                    .children(SettingsTab::ALL.into_iter().map(|tab| {
+                        let active = tab == active_tab;
+                        h_flex()
+                            .id(("settings-tab", tab as usize))
+                            .px_2p5()
+                            .py_2()
+                            .gap_2p5()
+                            .rounded_md()
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(if active { cx.theme().accent } else { cx.theme().transparent })
+                            .hover(|s| if active { s } else { s.bg(cx.theme().secondary.opacity(0.65)) })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.active_tab != tab {
+                                    this.cancel_recording(cx);
+                                    this.active_tab = tab;
+                                    if tab == SettingsTab::SearchEngine {
+                                        this.refresh_index_stats(cx);
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(16.))
+                                    .rounded_full()
+                                    .bg(if active { cx.theme().primary } else { cx.theme().transparent }),
+                            )
+                            .child(Icon::new(tab.icon()).size(px(15.)).text_color(if active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(if active { cx.theme().foreground } else { cx.theme().muted_foreground })
+                                    .child(tab.label()),
+                            )
+                    })),
+            )
+            .child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("运行模式：{mode_badge}")),
+            )
+    }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paths = self.engine.paths();
-        let mode_label = if paths.is_portable {
-            "便携模式 (Portable)"
+        let tab = self.active_tab;
+        let page_content = match tab {
+            SettingsTab::General => render_general_page(self, cx),
+            SettingsTab::SearchEngine => render_engine_page(self, cx),
+            SettingsTab::IndexRules => render_rules_page(self, cx),
+            SettingsTab::Storage => render_storage_page(self, cx),
+        };
+        let status_color: Hsla = if self.status_is_error {
+            rgb(0xef4444).into()
         } else {
-            "标准安装模式 (Standard)"
+            cx.theme().primary
         };
-        let is_recording = self.recording;
-        let current_mode = self.backend_mode;
-        let ev_label = if self.backend_status.everything.running && self.backend_status.everything.db_loaded {
-            "Everything：在线就绪"
-        } else if self.backend_status.everything.running {
-            "Everything：数据库加载中"
-        } else {
-            "Everything：未运行"
-        };
-        let builtin_label = match &self.backend_status.builtin {
-            Some(s) if s.ready && s.used_ntfs => {
-                format!("内置索引：NTFS 全盘（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
-            }
-            Some(s) if s.ready => {
-                format!("内置索引：普通全盘（{} 项 / {} 卷）", s.total_entries, s.indexed_volumes)
-            }
-            Some(_) => "内置索引：构建中...".to_string(),
-            None => "内置索引：未启动".to_string(),
-        };
-        let idx_status_label = format!(
-            "当前生效：{} | {} | {}",
-            self.backend_status.active_name, ev_label, builtin_label
-        );
 
-        v_flex()
-            .id("settings-scroll-body")
+        h_flex()
+            .id("settings-root")
             .size_full()
-            .p_5()
-            .gap_4()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(div().text_lg().font_semibold().child("QuickUp 偏好设置"))
+            .child(self.render_sidebar(cx))
             .child(
                 v_flex()
-                    .gap_2()
-                    .child(div().text_sm().child("快搜框最大展示条数"))
-                    .child(Input::new(&self.limit_input).small()),
-            )
-            // 交互式快捷键录制器：聚焦容器接收 KeyDown 与 ModifiersChanged
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(div().text_sm().child("全局唤醒快捷键（支持组合键或连续两次 Ctrl / Alt / Shift）"))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .child(
-                        h_flex()
-                            .id("hotkey-recorder")
-                            .track_focus(&self.recorder_focus)
-                            .on_key_down(cx.listener(|this, ev, _, cx| {
-                                this.handle_record_key_down(ev, cx);
-                            }))
-                            .on_modifiers_changed(cx.listener(|this, ev, _, cx| {
-                                this.handle_record_modifiers(ev, cx);
-                            }))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_recording(window, cx);
-                            }))
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if is_recording {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().border
-                            })
-                            .bg(if is_recording {
-                                cx.theme().accent
-                            } else {
-                                cx.theme().secondary
-                            })
-                            .justify_between()
-                            .items_center()
-                            .cursor_pointer()
-                            .child(div().text_sm().font_medium().child(if is_recording {
-                                "等待按键输入...".to_string()
-                            } else {
-                                self.recorded_hotkey.clone()
-                            }))
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                if is_recording { "Esc 取消" } else { "点击录制" },
-                            )),
-                    )
-                    .children(self.recorder_hint.clone().map(|hint| {
-                        div().text_xs().text_color(cx.theme().primary).child(hint)
-                    })),
-            )
-            // 文件索引服务管理与规则配置区
-            .child(
-                v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(div().text_sm().font_semibold().child("文件搜索引擎（Everything 优先 + 内置索引兜底）"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .children(
-                                [
-                                    FileSearchBackendMode::Auto,
-                                    FileSearchBackendMode::EverythingOnly,
-                                    FileSearchBackendMode::BuiltinOnly,
-                                ]
-                                .into_iter()
-                                .map(|mode| {
-                                    let btn = Button::new(("backend-mode", mode as usize))
-                                        .small()
-                                        .label(mode.label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.backend_mode = mode;
-                                            cx.notify();
-                                        }));
-                                    if mode == current_mode {
-                                        btn.primary()
-                                    } else {
-                                        btn
-                                    }
-                                }),
-                            ),
+                        v_flex()
+                            .px_5()
+                            .py_3p5()
+                            .gap_0p5()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(div().text_base().font_semibold().child(tab.label()))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tab.subtitle())),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(idx_status_label),
+                            .id("settings-page-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .p_5()
+                            .overflow_y_scrollbar()
+                            .child(page_content),
                     )
                     .child(
                         h_flex()
-                            .gap_2()
-                            .flex_wrap()
+                            .px_5()
+                            .py_3()
+                            .bg(cx.theme().secondary.opacity(0.28))
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
                             .child(
-                                Button::new("launch-everything-btn")
-                                    .small()
-                                    .primary()
-                                    .label("启动 Everything")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_backend_action(
-                                            "正在后台启动 Everything...",
-                                            "已启动 Everything 并刷新状态",
-                                            |eng| eng.try_launch_everything(),
-                                            cx,
-                                        );
-                                    })),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(status_color)
+                                    .truncate()
+                                    .child(self.status_msg.clone().unwrap_or_default()),
                             )
                             .child(
-                                Button::new("launch-index-normal")
-                                    .small()
-                                    .label("启动/重启内置索引")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_backend_action(
-                                            "正在静默重启内置全盘索引服务...",
-                                            "已无黑框启动内置全盘索引服务（稍候点“刷新状态”查看进度）",
-                                            |eng| eng.try_launch_index_service(),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("launch-ntfs-admin")
-                                    .small()
-                                    .label("管理员启动 NTFS")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_backend_action(
-                                            "正在请求 UAC 管理员权限...",
-                                            "已无黑框启动全盘 NTFS 索引服务",
-                                            |eng| eng.try_launch_index_service_elevated(),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("rebuild-index-now")
-                                    .small()
-                                    .label("重建内置索引")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_backend_action(
-                                            "正在触发内置索引重建...",
-                                            "已触发后台流式重建索引",
-                                            |eng| eng.trigger_index_rebuild(),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("refresh-index-status")
-                                    .small()
-                                    .label("刷新状态")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_index_stats(cx);
-                                    })),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("open-config-dir")
+                                            .small()
+                                            .label("打开配置目录")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let dir = this.engine.paths().config_dir.clone();
+                                                cx.background_executor()
+                                                    .spawn(async move {
+                                                        let _ = platform_win::open_with_default_app(&dir);
+                                                    })
+                                                    .detach();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("save-settings")
+                                            .small()
+                                            .primary()
+                                            .label("保存设置")
+                                            .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                                    ),
                             ),
-                    )
-                    .child(div().text_xs().child("Everything.exe 路径（留空自动探测）"))
-                    .child(Input::new(&self.everything_path_input).small())
-                    .child(div().text_xs().child("自定义扫描目录（普通权限目录模式生效，分号分隔）"))
-                    .child(Input::new(&self.index_dirs_input).small())
-                    .child(div().text_xs().child("排除目录关键词（逗号分隔）"))
-                    .child(Input::new(&self.exclude_dirs_input).small())
-                    .child(div().text_xs().child("排除文件后缀（逗号分隔）"))
-                    .child(Input::new(&self.exclude_exts_input).small()),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .p_3()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("运行模式: {mode_label}"))
-                    .child(format!("配置文件: {}", paths.config_file().display()))
-                    .child(format!("业务数据库: {}", paths.database_file().display()))
-                    .child(format!("日志目录: {}", paths.logs_dir().display())),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("save-settings")
-                            .primary()
-                            .label("保存设置")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
-                    )
-                    .child(
-                        Button::new("open-config-dir")
-                            .label("打开配置目录")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                let _ = platform_win::open_with_default_app(
-                                    &this.engine.paths().config_dir,
-                                );
-                            })),
                     ),
             )
-            .children(self.status_msg.clone().map(|msg| {
-                div().text_xs().text_color(cx.theme().primary).child(msg)
-            }))
-            .overflow_y_scrollbar()
     }
 }

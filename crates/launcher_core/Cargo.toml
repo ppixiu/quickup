@@ -5,9 +5,8 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-capture_ocr.workspace = true
-clipboard.workspace = true
 directories.workspace = true
+file_index.workspace = true
 launcher_protocol.workspace = true
 nucleo-matcher.workspace = true
 pinyin.workspace = true

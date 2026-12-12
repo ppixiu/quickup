@@ -1,0 +1,16 @@
+[package]
+name = "file_index"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+launcher_protocol.workspace = true
+nucleo-matcher.workspace = true
+pinyin.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

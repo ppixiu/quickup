@@ -67,6 +67,7 @@ impl SearchProvider for AppSearchProvider {
             return Ok(apps.iter().map(|a| to_item(a, 10)).collect());
         }
 
+        let trimmed_lower = trimmed.to_ascii_lowercase();
         let mut matcher = Matcher::new(Config::DEFAULT);
         let pattern = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
         let mut buf = Vec::new();
@@ -74,12 +75,29 @@ impl SearchProvider for AppSearchProvider {
 
         for app in apps.iter() {
             let mut best = score_text(&pattern, &mut matcher, &mut buf, &app.name, 120);
+            if app.name.to_ascii_lowercase() == trimmed_lower {
+                best = Some(best.unwrap_or(0).max(520));
+            }
             if self.enable_pinyin {
                 if let Some(s) = score_text(&pattern, &mut matcher, &mut buf, &app.pinyin_initials, 90) {
-                    best = Some(best.map_or(s, |cur| cur.max(s)));
+                    let bonus = if app.pinyin_initials == trimmed_lower {
+                        260
+                    } else if app.pinyin_initials.starts_with(&trimmed_lower) {
+                        120
+                    } else {
+                        0
+                    };
+                    best = Some(best.map_or(s + bonus, |cur| cur.max(s + bonus)));
                 }
                 if let Some(s) = score_text(&pattern, &mut matcher, &mut buf, &app.pinyin_full, 70) {
-                    best = Some(best.map_or(s, |cur| cur.max(s)));
+                    let bonus = if app.pinyin_full == trimmed_lower {
+                        300
+                    } else if app.pinyin_full.starts_with(&trimmed_lower) {
+                        140
+                    } else {
+                        0
+                    };
+                    best = Some(best.map_or(s + bonus, |cur| cur.max(s + bonus)));
                 }
             }
             if let Some(score) = best {

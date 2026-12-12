@@ -12,11 +12,10 @@ edition = "2024"
 
 [workspace.dependencies]
 # 工作区内部 Crate 路径声明，统一供各成员按 workspace = true 引用
+file_index = { path = "crates/file_index" }
 launcher_protocol = { path = "crates/launcher_protocol" }
 launcher_core = { path = "crates/launcher_core" }
 platform_win = { path = "crates/platform_win" }
-clipboard = { path = "crates/clipboard" }
-capture_ocr = { path = "crates/capture_ocr" }
 
 # UI 框架
 gpui-kit = { version = "0.13", features = ["gpui-fast"] }
@@ -41,7 +40,6 @@ pinyin = "0.10"
 # Windows 系统集成
 global-hotkey = "0.6"
 tray-icon = "0.19"
-xcap = "0.0.14"
 image = "0.25"
 rusqlite = { version = "0.32", features = ["bundled"] }
 blake3 = "1"
@@ -51,7 +49,10 @@ version = "0.61"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
@@ -73,6 +74,9 @@ opt-level = 3
 
 [profile.dev.package.bincode]
 opt-level = 3
+
+[profile.dev.package.file_index]
+opt-level = 2
 
 [profile.dev.package.index_service]
 opt-level = 2

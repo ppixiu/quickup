@@ -177,20 +177,21 @@ pub fn query_everything_status() -> EverythingStatus {
     }
 }
 
-/// 通过 Win32 `WM_COPYDATA` 向本机 Everything 发起分页检索
+/// 通过 Win32 `WM_COPYDATA` 向本机 Everything 发起分页检索（支持目录与多扩展名分类过滤）
 pub fn query_everything(
     query: &str,
     offset: usize,
     limit: usize,
     dirs_only: bool,
+    extensions: &[String],
 ) -> Result<EverythingSearchResult> {
     #[cfg(windows)]
     {
-        query_everything_win(query, offset, limit, dirs_only)
+        query_everything_win(query, offset, limit, dirs_only, extensions)
     }
     #[cfg(not(windows))]
     {
-        let _ = (query, offset, limit, dirs_only);
+        let _ = (query, offset, limit, dirs_only, extensions);
         anyhow::bail!("Everything IPC 仅支持 Windows 平台")
     }
 }
@@ -219,6 +220,7 @@ fn query_everything_win(
     offset: usize,
     limit: usize,
     dirs_only: bool,
+    extensions: &[String],
 ) -> Result<EverythingSearchResult> {
     use std::cell::RefCell;
     use std::ffi::c_void;
@@ -292,16 +294,27 @@ fn query_everything_win(
     }
     .context("创建 Everything IPC 回调消息窗失败")?;
 
-    // 拼接 Everything 原生查询词（仅目录时自动追加 folder: 修饰符）
-    let effective_query = if dirs_only && !query.to_ascii_lowercase().contains("folder:") {
-        if query.trim().is_empty() {
-            "folder:".to_string()
-        } else {
-            format!("folder: {}", query.trim())
+    // 拼接 Everything 原生查询词（支持 folder: 与 ext:pdf;docx;md 多扩展名分类过滤）
+    let mut parts = Vec::new();
+    if dirs_only && !query.to_ascii_lowercase().contains("folder:") {
+        parts.push("folder:".to_string());
+    }
+    if !extensions.is_empty() {
+        let joined = extensions
+            .iter()
+            .map(|e| e.trim().trim_start_matches('.'))
+            .filter(|e| !e.is_empty())
+            .collect::<Vec<_>>()
+            .join(";");
+        if !joined.is_empty() {
+            parts.push(format!("ext:{joined}"));
         }
-    } else {
-        query.trim().to_string()
-    };
+    }
+    let trimmed = query.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    let effective_query = parts.join(" ");
 
     let query_u16: Vec<u16> = effective_query.encode_utf16().chain(Some(0)).collect();
     let header = EverythingIpcQuery2 {

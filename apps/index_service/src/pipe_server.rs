@@ -3,9 +3,8 @@
 //! 提权运行的 `index_service` 通过自定义 SDDL 安全描述符放行本机已认证用户，
 //! 确保普通权限 `launcher_app` 不会触发 `ERROR_ACCESS_DENIED (os error 5)`。
 
-use crate::index::MultiVolumeIndex;
-use crate::scanner;
 use anyhow::{Context, Result};
+use file_index::{MultiVolumeIndex, build_volumes_streaming, spawn_usn_watchers};
 use launcher_protocol::{
     DEFAULT_PIPE_NAME, IpcRequest, IpcResponse, MAX_FRAME_BYTES, decode_payload, encode_frame,
 };
@@ -185,9 +184,9 @@ fn dispatch_request(req: IpcRequest, index: &Arc<RwLock<MultiVolumeIndex>>) -> I
             // 在后台线程按盘流式重建索引，避免阻塞当前 IPC 管道响应
             let bg_index = index.clone();
             tokio::task::spawn_blocking(move || {
-                let (used_ntfs, watchers) = scanner::build_volumes_streaming(&scan_dirs, &bg_index);
+                let (used_ntfs, watchers) = build_volumes_streaming(&scan_dirs, &bg_index);
                 if used_ntfs {
-                    scanner::spawn_usn_watchers(watchers, bg_index);
+                    spawn_usn_watchers(watchers, bg_index);
                 }
             });
             IpcResponse::Ack
@@ -199,7 +198,7 @@ fn dispatch_request(req: IpcRequest, index: &Arc<RwLock<MultiVolumeIndex>>) -> I
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use crate::index::VolumeIndex;
+    use file_index::VolumeIndex;
     use std::io::{Read, Write};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
