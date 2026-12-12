@@ -1,22 +1,79 @@
-//! QuickUp Windows 一体化安装/卸载程序（v0.1.0）
+#![windows_subsystem = "windows"]
+//! QuickUp Windows 图形化安装与卸载向导（v0.1.0）
 //!
-//! - 内嵌 Release 版 `launcher_app.exe` 与 `index_service.exe`（零外部依赖单文件安装包）
-//! - 自动请求 UAC 管理员权限，部署至 `C:\Program Files\QuickUp`
-//! - 注册并启动开机自启的 `QuickUpIndexService` Windows 系统服务（NTFS USN 实时索引）
-//! - 创建开始菜单与桌面快捷方式，写入 Windows「应用与功能」标准卸载注册表项
-//! - 安装完成后通过 `explorer.exe` 以普通用户权限启动 `launcher_app.exe`（不继承管理员权限）
+//! 纯原生 Win32 现代控件界面（ComCtl32 v6 + PerMonitorV2 High-DPI + 微软雅黑字体），
+//! 全程无黑框，支持自定义安装路径浏览、服务/快捷方式复选框配置、实时进度条与静默参数 `--silent`。
 
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod ops;
+
+use ops::{APP_VERSION, InstallOptions, default_install_dir, pick_install_folder, to_wide};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreateSolidBrush, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+    DrawTextW, EndPaint, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
+    FillRect, GetDC, GetDeviceCaps, GetSysColorBrush, HBRUSH, HFONT, LOGPIXELSX, PAINTSTRUCT,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
+    CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW,
+    IDC_ARROW, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+    SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_PAINT, WM_SETFONT, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
+};
+use windows::core::PCWSTR;
 
-const APP_VERSION: &str = "0.1.0";
-const SERVICE_NAME: &str = "QuickUpIndexService";
-const LAUNCHER_BYTES: &[u8] = include_bytes!("../../../target/release/quickup.exe");
-const SERVICE_BYTES: &[u8] = include_bytes!("../../../target/release/quickup_index_service.exe");
+const ID_PATH_EDIT: usize = 101;
+const ID_BROWSE_BTN: usize = 102;
+const ID_CHK_SERVICE: usize = 103;
+const ID_CHK_STARTMENU: usize = 104;
+const ID_CHK_DESKTOP: usize = 105;
+const ID_CHK_LAUNCH: usize = 106;
+const ID_ACTION_BTN: usize = 107;
+const ID_CANCEL_BTN: usize = 108;
+
+const WM_APP_PROGRESS: u32 = WM_APP + 10;
+const WM_APP_DONE: u32 = WM_APP + 11;
+
+struct UiState {
+    uninstall_mode: bool,
+    busy: bool,
+    finished: bool,
+    dpi: i32,
+    hwnd: HWND,
+    path_edit: HWND,
+    browse_btn: HWND,
+    chk_service: HWND,
+    chk_startmenu: HWND,
+    chk_desktop: HWND,
+    chk_launch: HWND,
+    progress_bar: HWND,
+    status_label: HWND,
+    action_btn: HWND,
+    cancel_btn: HWND,
+    font_ui: HFONT,
+    font_title: HFONT,
+    font_sub: HFONT,
+    pending_status: String,
+    done_result: Option<Result<(), String>>,
+}
+
+// 仅在单一 Win32 UI 线程与后台进度通知间同步极少量状态
+unsafe impl Send for UiState {}
+
+static UI: OnceLock<Mutex<UiState>> = OnceLock::new();
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -28,221 +85,489 @@ fn main() {
     let uninstall_mode = exe_is_uninstaller
         || args.iter().any(|a| a.eq_ignore_ascii_case("--uninstall") || a.eq_ignore_ascii_case("/uninstall"));
 
-    let res = if uninstall_mode {
-        run_uninstall(silent)
+    if silent {
+        let res = if uninstall_mode {
+            ops::run_uninstall(|_, _| {})
+        } else {
+            ops::run_install(
+                &InstallOptions {
+                    install_dir: default_install_dir(),
+                    install_service: true,
+                    create_start_menu: true,
+                    create_desktop: true,
+                    launch_after: false,
+                },
+                |_, _| {},
+            )
+        };
+        if res.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    run_gui(uninstall_mode);
+}
+
+fn s(val: i32, dpi: i32) -> i32 {
+    (val * dpi) / 96
+}
+
+fn create_font(height_pt: i32, weight: i32, dpi: i32) -> HFONT {
+    let face = to_wide("Microsoft YaHei UI");
+    let mut name = [0u16; 32];
+    let n = face.len().min(32);
+    name[..n].copy_from_slice(&face[..n]);
+    unsafe {
+        CreateFontW(
+            -s(height_pt, dpi),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            FONT_CHARSET(1),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            FONT_QUALITY(5),
+            0,
+            PCWSTR(name.as_ptr()),
+        )
+    }
+}
+
+fn run_gui(uninstall_mode: bool) {
+    unsafe {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
+
+        let hdc_screen = GetDC(None);
+        let dpi = if !hdc_screen.is_invalid() {
+            let d = GetDeviceCaps(Some(hdc_screen), LOGPIXELSX);
+            let _ = ReleaseDC(None, hdc_screen);
+            d.max(96)
+        } else {
+            96
+        };
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class_name = to_wide("NookloomQuickUpSetupWnd");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: GetSysColorBrush(windows::Win32::Graphics::Gdi::COLOR_WINDOW),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let w = s(560, dpi);
+        let h = s(if uninstall_mode { 315 } else { 425 }, dpi);
+        let sx = GetSystemMetrics(SM_CXSCREEN);
+        let sy = GetSystemMetrics(SM_CYSCREEN);
+        let x = ((sx - w) / 2).max(0);
+        let y = ((sy - h) / 2).max(0);
+
+        let title = if uninstall_mode {
+            format!("卸载 QuickUp v{APP_VERSION}")
+        } else {
+            format!("QuickUp v{APP_VERSION} 安装向导")
+        };
+        let title_w = to_wide(&title);
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            style,
+            x, y, w, h,
+            None, None, Some(hinst), None,
+        ) else {
+            return;
+        };
+
+        init_controls(hwnd, hinst, dpi, uninstall_mode);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn make_ctrl(
+    parent: HWND,
+    hinst: HINSTANCE,
+    cls: &str,
+    text: &str,
+    style: WINDOW_STYLE,
+    ex: WINDOW_EX_STYLE,
+    rect: (i32, i32, i32, i32),
+    id: usize,
+    font: HFONT,
+) -> HWND {
+    let cls_w = to_wide(cls);
+    let txt_w = to_wide(text);
+    let h = unsafe {
+        CreateWindowExW(
+            ex,
+            PCWSTR(cls_w.as_ptr()),
+            PCWSTR(txt_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | style,
+            rect.0, rect.1, rect.2, rect.3,
+            Some(parent),
+            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _)),
+            Some(hinst),
+            None,
+        )
+    }
+    .unwrap_or_default();
+    if !font.is_invalid() {
+        unsafe { SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1))) };
+    }
+    h
+}
+
+unsafe fn init_controls(hwnd: HWND, hinst: HINSTANCE, dpi: i32, uninstall_mode: bool) {
+    let font_ui = create_font(15, 400, dpi);
+    let font_title = create_font(22, 700, dpi);
+    let font_sub = create_font(13, 400, dpi);
+    let sc = |v: i32| s(v, dpi);
+    let left = sc(24);
+    let full_w = sc(496);
+
+    let (mut path_edit, mut browse_btn) = (HWND::default(), HWND::default());
+    let (mut chk_service, mut chk_startmenu, mut chk_desktop, mut chk_launch) =
+        (HWND::default(), HWND::default(), HWND::default(), HWND::default());
+
+    let progress_y = if uninstall_mode {
+        unsafe {
+            make_ctrl(
+                hwnd, hinst, "STATIC",
+                "将移除 QuickUp 程序文件、桌面/开始菜单快捷方式并停止卸载 QuickUpIndexService 系统服务。\n用户配置与日志保留在 %APPDATA%\\nookloom\\quickup 中。",
+                WINDOW_STYLE(0), WINDOW_EX_STYLE(0),
+                (left, sc(102), full_w, sc(46)), 0, font_ui,
+            );
+        }
+        sc(166)
     } else {
-        run_install(silent)
+        let def_dir = default_install_dir().display().to_string();
+        unsafe {
+            make_ctrl(hwnd, hinst, "STATIC", "安装目标文件夹：", WINDOW_STYLE(0), WINDOW_EX_STYLE(0), (left, sc(98), sc(180), sc(20)), 0, font_ui);
+            path_edit = make_ctrl(hwnd, hinst, "EDIT", &def_dir, WS_TABSTOP | WS_BORDER | WINDOW_STYLE(0x0080), WINDOW_EX_STYLE(0), (left, sc(122), sc(402), sc(28)), ID_PATH_EDIT, font_ui);
+            browse_btn = make_ctrl(hwnd, hinst, "BUTTON", "浏览...", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), (left + sc(410), sc(121), sc(86), sc(30)), ID_BROWSE_BTN, font_ui);
+
+            let chk_style = WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
+            chk_service = make_ctrl(hwnd, hinst, "BUTTON", "注册并启动 NTFS 实时索引系统服务（推荐，主程序常驻 ~20MB）", chk_style, WINDOW_EX_STYLE(0), (left, sc(162), full_w, sc(24)), ID_CHK_SERVICE, font_ui);
+            chk_startmenu = make_ctrl(hwnd, hinst, "BUTTON", "创建开始菜单快捷方式", chk_style, WINDOW_EX_STYLE(0), (left, sc(190), sc(220), sc(24)), ID_CHK_STARTMENU, font_ui);
+            chk_desktop = make_ctrl(hwnd, hinst, "BUTTON", "创建桌面快捷方式", chk_style, WINDOW_EX_STYLE(0), (left + sc(240), sc(190), sc(220), sc(24)), ID_CHK_DESKTOP, font_ui);
+            chk_launch = make_ctrl(hwnd, hinst, "BUTTON", "安装完成后以普通用户权限立即启动 QuickUp", chk_style, WINDOW_EX_STYLE(0), (left, sc(218), full_w, sc(24)), ID_CHK_LAUNCH, font_ui);
+
+            for chk in [chk_service, chk_startmenu, chk_desktop, chk_launch] {
+                SendMessageW(chk, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
+            }
+        }
+        sc(260)
     };
 
-    if let Err(err) = res {
-        eprintln!("\n[错误] 操作失败：{err}");
-        if !silent {
-            wait_enter("按回车键退出...");
+    let status_init = if uninstall_mode {
+        "准备就绪，点击“确认卸载”移除程序与系统服务"
+    } else {
+        "准备就绪，点击“立即安装”开始部署"
+    };
+    let (progress_bar, status_label, action_btn, cancel_btn) = unsafe {
+        let st = make_ctrl(hwnd, hinst, "STATIC", status_init, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), (left, progress_y, full_w, sc(20)), 0, font_ui);
+        let pb_cls = String::from_utf16_lossy(PROGRESS_CLASSW.as_wide());
+        let pb = make_ctrl(hwnd, hinst, &pb_cls, "", WINDOW_STYLE(0), WINDOW_EX_STYLE(0), (left, progress_y + sc(26), full_w, sc(18)), 0, HFONT::default());
+        SendMessageW(pb, PBM_SETRANGE32, Some(WPARAM(0)), Some(LPARAM(100)));
+
+        let btn_y = progress_y + sc(62);
+        let act_txt = if uninstall_mode { "确认卸载" } else { "立即安装" };
+        let act = make_ctrl(hwnd, hinst, "BUTTON", act_txt, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), (left + full_w - sc(206), btn_y, sc(102), sc(34)), ID_ACTION_BTN, font_ui);
+        let cancel = make_ctrl(hwnd, hinst, "BUTTON", "取消", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), (left + full_w - sc(94), btn_y, sc(94), sc(34)), ID_CANCEL_BTN, font_ui);
+        (pb, st, act, cancel)
+    };
+
+    let _ = UI.set(Mutex::new(UiState {
+        uninstall_mode,
+        busy: false,
+        finished: false,
+        dpi,
+        hwnd,
+        path_edit,
+        browse_btn,
+        chk_service,
+        chk_startmenu,
+        chk_desktop,
+        chk_launch,
+        progress_bar,
+        status_label,
+        action_btn,
+        cancel_btn,
+        font_ui,
+        font_title,
+        font_sub,
+        pending_status: String::new(),
+        done_result: None,
+    }));
+}
+
+unsafe fn read_edit_text(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n]).trim().to_string()
+}
+
+unsafe fn is_checked(hwnd: HWND) -> bool {
+    unsafe { SendMessageW(hwnd, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1 }
+}
+
+unsafe fn set_ctrl_enabled(hwnd: HWND, enabled: bool) {
+    if !hwnd.0.is_null() {
+        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(hwnd, enabled) };
+    }
+}
+
+unsafe fn paint_banner(hwnd: HWND, state: &UiState) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let sc = |v: i32| s(v, state.dpi);
+
+    // 顶部品牌蓝色横幅 (#2563EB -> COLORREF BGR = 0x00EB6325)
+    let banner = RECT { left: 0, top: 0, right: sc(600), bottom: sc(80) };
+    let brush = unsafe { CreateSolidBrush(COLORREF(0x00EB_6325)) };
+    unsafe {
+        FillRect(hdc, &banner, brush);
+        let _ = DeleteObject(brush.into());
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+
+        let old = SelectObject(hdc, state.font_title.into());
+        let title_str = if state.uninstall_mode {
+            format!("卸载 QuickUp v{APP_VERSION}")
+        } else {
+            format!("QuickUp v{APP_VERSION}")
+        };
+        let mut title = to_wide(&title_str);
+        let title_len = title.len().saturating_sub(1);
+        let mut r1 = RECT { left: sc(24), top: sc(14), right: sc(520), bottom: sc(46) };
+        DrawTextW(hdc, &mut title[..title_len], &mut r1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, state.font_sub.into());
+        SetTextColor(hdc, COLORREF(0x00FE_E8DB));
+        let mut sub = to_wide("Nookloom 桌面快速启动器 · 原生中文拼音检索 & NTFS 实时索引");
+        let sub_len = sub.len().saturating_sub(1);
+        let mut r2 = RECT { left: sc(24), top: sc(46), right: sc(520), bottom: sc(68) };
+        DrawTextW(hdc, &mut sub[..sub_len], &mut r2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, old);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+fn start_background_worker() {
+    let (uninstall_mode, hwnd_raw, opts) = {
+        let mut st = UI.get().unwrap().lock().unwrap();
+        if st.busy || st.finished {
+            return;
         }
-        std::process::exit(1);
+        let dir_text = unsafe { read_edit_text(st.path_edit) };
+        let install_dir = if dir_text.is_empty() {
+            default_install_dir()
+        } else {
+            PathBuf::from(dir_text)
+        };
+        let opts = InstallOptions {
+            install_dir,
+            install_service: unsafe { is_checked(st.chk_service) },
+            create_start_menu: unsafe { is_checked(st.chk_startmenu) },
+            create_desktop: unsafe { is_checked(st.chk_desktop) },
+            launch_after: unsafe { is_checked(st.chk_launch) },
+        };
+        st.busy = true;
+        unsafe {
+            for h in [st.path_edit, st.browse_btn, st.chk_service, st.chk_startmenu, st.chk_desktop, st.chk_launch, st.action_btn, st.cancel_btn] {
+                set_ctrl_enabled(h, false);
+            }
+        }
+        (st.uninstall_mode, st.hwnd.0 as isize, opts)
+    };
+
+    thread::spawn(move || {
+        let post_progress = move |pct: u32, msg: &str| {
+            if let Some(m) = UI.get()
+                && let Ok(mut st) = m.lock()
+            {
+                st.pending_status = msg.to_string();
+            }
+            let hwnd = HWND(hwnd_raw as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_PROGRESS, WPARAM(pct as usize), LPARAM(0));
+            }
+        };
+
+        let result = if uninstall_mode {
+            ops::run_uninstall(post_progress)
+        } else {
+            ops::run_install(&opts, post_progress)
+        };
+
+        if let Some(m) = UI.get()
+            && let Ok(mut st) = m.lock()
+        {
+            st.done_result = Some(result);
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_DONE, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            if let Some(m) = UI.get()
+                && let Ok(st) = m.lock()
+            {
+                unsafe { paint_banner(hwnd, &st) };
+                return LRESULT(0);
+            }
+        }
+        WM_CTLCOLORSTATIC => {
+            // 让静态文本标签使用透明白底，避免在白色窗口上出现灰色方框背景
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT);
+                let brush: HBRUSH = GetSysColorBrush(windows::Win32::Graphics::Gdi::COLOR_WINDOW);
+                return LRESULT(brush.0 as isize);
+            }
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            match id {
+                ID_BROWSE_BTN => {
+                    if let Some(folder) = pick_install_folder(hwnd) {
+                        let text = to_wide(&folder.display().to_string());
+                        if let Some(m) = UI.get()
+                            && let Ok(st) = m.lock()
+                        {
+                            unsafe { let _ = SetWindowTextW(st.path_edit, PCWSTR(text.as_ptr())); }
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                ID_ACTION_BTN => {
+                    start_background_worker();
+                    return LRESULT(0);
+                }
+                ID_CANCEL_BTN => {
+                    let can_close = UI.get().and_then(|m| m.lock().ok()).is_none_or(|st| !st.busy);
+                    if can_close {
+                        unsafe { let _ = DestroyWindow(hwnd); }
+                    }
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+        WM_APP_PROGRESS => {
+            if let Some(m) = UI.get()
+                && let Ok(st) = m.lock()
+            {
+                let txt = to_wide(&st.pending_status);
+                unsafe {
+                    SendMessageW(st.progress_bar, PBM_SETPOS, Some(wparam), Some(LPARAM(0)));
+                    let _ = SetWindowTextW(st.status_label, PCWSTR(txt.as_ptr()));
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_APP_DONE => {
+            let outcome = if let Some(m) = UI.get()
+                && let Ok(mut st) = m.lock()
+            {
+                st.busy = false;
+                let res = st.done_result.take().unwrap_or(Ok(()));
+                if res.is_ok() {
+                    st.finished = true;
+                    let done_lbl = to_wide("完成");
+                    unsafe {
+                        let _ = SetWindowTextW(st.cancel_btn, PCWSTR(done_lbl.as_ptr()));
+                        set_ctrl_enabled(st.cancel_btn, true);
+                    }
+                } else {
+                    unsafe {
+                        for h in [st.path_edit, st.browse_btn, st.chk_service, st.chk_startmenu, st.chk_desktop, st.chk_launch, st.action_btn, st.cancel_btn] {
+                            set_ctrl_enabled(h, true);
+                        }
+                    }
+                }
+                Some((st.uninstall_mode, res))
+            } else {
+                None
+            };
+            if let Some((uninstall_mode, res)) = outcome {
+                match res {
+                    Ok(()) => {
+                        let msg = to_wide(if uninstall_mode {
+                            "QuickUp 与索引服务已卸载完成。"
+                        } else {
+                            "QuickUp v0.1.0 安装成功！\n已部署至目标目录并完成配置。"
+                        });
+                        let cap = to_wide("QuickUp 安装向导");
+                        unsafe { MessageBoxW(Some(hwnd), PCWSTR(msg.as_ptr()), PCWSTR(cap.as_ptr()), MB_OK | MB_ICONINFORMATION) };
+                    }
+                    Err(err) => {
+                        let msg = to_wide(&format!("操作失败：{err}"));
+                        let cap = to_wide("QuickUp 安装向导");
+                        unsafe { MessageBoxW(Some(hwnd), PCWSTR(msg.as_ptr()), PCWSTR(cap.as_ptr()), MB_OK | MB_ICONERROR) };
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            let busy = UI.get().and_then(|m| m.lock().ok()).is_some_and(|st| st.busy);
+            if busy {
+                return LRESULT(0);
+            }
+        }
+        WM_DESTROY => {
+            if let Some(m) = UI.get()
+                && let Ok(st) = m.lock()
+            {
+                unsafe {
+                    for f in [st.font_ui, st.font_title, st.font_sub] {
+                        if !f.is_invalid() {
+                            let _ = DeleteObject(f.into());
+                        }
+                    }
+                }
+            }
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        _ => {}
     }
-    if !silent {
-        wait_enter("\n操作已完成，按回车键关闭窗口...");
-    }
-}
-
-fn install_dir() -> PathBuf {
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-    PathBuf::from(pf).join("nookloom").join("quickup")
-}
-
-fn run_install(silent: bool) -> Result<(), String> {
-    let dir = install_dir();
-    println!("================================================");
-    println!("  QuickUp v{APP_VERSION} 桌面快速启动器安装程序");
-    println!("================================================");
-    println!("安装目录：{}", dir.display());
-    println!("系统服务：{SERVICE_NAME}（NTFS 实时索引，自动启动）");
-
-    if !silent {
-        print!("\n按回车键开始安装（Ctrl+C 取消）...");
-        let _ = io::stdout().flush();
-        let mut line = String::new();
-        let _ = io::stdin().read_line(&mut line);
-    }
-
-    println!("\n[1/5] 停止旧进程与旧索引服务...");
-    stop_running_processes_and_service();
-
-    println!("[2/5] 释放程序文件至 {} ...", dir.display());
-    fs::create_dir_all(&dir).map_err(|e| format!("创建安装目录失败: {e}"))?;
-    let launcher_exe = dir.join("quickup.exe");
-    let service_exe = dir.join("quickup_index_service.exe");
-    let uninstall_exe = dir.join("uninstall.exe");
-    fs::write(&launcher_exe, LAUNCHER_BYTES).map_err(|e| format!("写入 quickup.exe 失败: {e}"))?;
-    fs::write(&service_exe, SERVICE_BYTES).map_err(|e| format!("写入 quickup_index_service.exe 失败: {e}"))?;
-    if let Ok(self_exe) = std::env::current_exe()
-        && !self_exe.eq(&uninstall_exe)
-    {
-        let _ = fs::copy(&self_exe, &uninstall_exe);
-    }
-
-    println!("[3/5] 注册并启动 Windows 服务 {SERVICE_NAME}...");
-    register_and_start_service(&service_exe)?;
-
-    println!("[4/5] 创建开始菜单/桌面快捷方式并写入系统卸载项...");
-    create_shortcuts(&launcher_exe, &dir);
-    register_add_remove_programs(&dir, &launcher_exe, &uninstall_exe);
-
-    println!("[5/5] 以普通用户权限启动 QuickUp...");
-    // 通过 explorer.exe 间接地以标准用户权限拉起 UI 主程序，不继承安装程序的管理员令牌
-    let _ = Command::new("explorer.exe").arg(&launcher_exe).spawn();
-    println!("\n✓ QuickUp v{APP_VERSION} 安装成功！服务已后台就绪，使用快捷键即可唤起快搜框。");
-    Ok(())
-}
-
-fn run_uninstall(silent: bool) -> Result<(), String> {
-    let dir = install_dir();
-    println!("================================================");
-    println!("  QuickUp v{APP_VERSION} 卸载程序");
-    println!("================================================");
-
-    if !silent {
-        print!("\n将移除 QuickUp 程序及系统服务 {SERVICE_NAME}，按回车确认卸载...");
-        let _ = io::stdout().flush();
-        let mut line = String::new();
-        let _ = io::stdin().read_line(&mut line);
-    }
-
-    println!("\n[1/3] 停止进程并卸载 Windows 服务 {SERVICE_NAME}...");
-    stop_running_processes_and_service();
-
-    println!("[2/3] 清理快捷方式与系统卸载注册表项...");
-    remove_shortcuts();
-    let _ = Command::new("reg.exe")
-        .args(["delete", r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\QuickUp", "/f"])
-        .status();
-
-    println!("[3/3] 清理安装目录 {} ...", dir.display());
-    let _ = fs::remove_file(dir.join("quickup.exe"));
-    let _ = fs::remove_file(dir.join("quickup_index_service.exe"));
-    // 通过延迟子进程自清理 uninstall.exe 与安装目录（忽略锁定失败）
-    let cleanup = format!(
-        "ping 127.0.0.1 -n 3 > nul & rmdir /S /Q \"{}\"",
-        dir.display()
-    );
-    let _ = Command::new("cmd.exe").args(["/C", &cleanup]).spawn();
-
-    println!("\n✓ QuickUp 已卸载完成（用户配置与日志保留在 AppData 中，如需彻底清除可手动删除）。");
-    Ok(())
-}
-
-fn stop_running_processes_and_service() {
-    let _ = Command::new("taskkill.exe").args(["/F", "/IM", "quickup.exe"]).status();
-    let _ = Command::new("taskkill.exe").args(["/F", "/IM", "launcher_app.exe"]).status();
-    let _ = Command::new("sc.exe").args(["stop", SERVICE_NAME]).status();
-    thread::sleep(Duration::from_millis(600));
-    let _ = Command::new("taskkill.exe").args(["/F", "/IM", "quickup_index_service.exe"]).status();
-    let _ = Command::new("taskkill.exe").args(["/F", "/IM", "index_service.exe"]).status();
-    let _ = Command::new("sc.exe").args(["delete", SERVICE_NAME]).status();
-    thread::sleep(Duration::from_millis(500));
-}
-
-fn register_and_start_service(service_exe: &Path) -> Result<(), String> {
-    let bin_path = format!("\"{}\" --service", service_exe.display());
-    let status = Command::new("sc.exe")
-        .args([
-            "create",
-            SERVICE_NAME,
-            "binPath=",
-            &bin_path,
-            "start=",
-            "auto",
-            "DisplayName=",
-            "QuickUp File Index Service",
-        ])
-        .status()
-        .map_err(|e| format!("调用 sc.exe create 失败: {e}"))?;
-    if !status.success() {
-        return Err("注册 Windows 服务失败（请确认已通过管理员 UAC 授权）".to_string());
-    }
-    let _ = Command::new("sc.exe")
-        .args([
-            "description",
-            SERVICE_NAME,
-            "QuickUp 自研 NTFS 实时文件索引后台服务（支持中文拼音全盘秒搜）",
-        ])
-        .status();
-    let _ = Command::new("sc.exe")
-        .args([
-            "failure",
-            SERVICE_NAME,
-            "reset=",
-            "86400",
-            "actions=",
-            "restart/5000/restart/10000/restart/30000",
-        ])
-        .status();
-    let start_st = Command::new("sc.exe")
-        .args(["start", SERVICE_NAME])
-        .status()
-        .map_err(|e| format!("启动服务失败: {e}"))?;
-    if !start_st.success() {
-        eprintln!("[提示] 服务已注册为开机自启，首次拉起返回非零状态，请稍候检查服务管理器。");
-    }
-    Ok(())
-}
-
-fn create_shortcuts(launcher_exe: &Path, work_dir: &Path) {
-    let start_menu = PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()))
-        .join(r"Microsoft\Windows\Start Menu\Programs\QuickUp");
-    let _ = fs::create_dir_all(&start_menu);
-    let desktop = PathBuf::from(std::env::var("PUBLIC").unwrap_or_else(|_| r"C:\Users\Public".into()))
-        .join("Desktop");
-
-    let script = format!(
-        "$ws = New-Object -ComObject WScript.Shell; \
-         foreach ($lnk in @('{}','{}')) {{ \
-           $s = $ws.CreateShortcut($lnk); \
-           $s.TargetPath = '{}'; \
-           $s.WorkingDirectory = '{}'; \
-           $s.Description = 'QuickUp 快速启动器'; \
-           $s.Save() \
-         }}",
-        start_menu.join("QuickUp.lnk").display(),
-        desktop.join("QuickUp.lnk").display(),
-        launcher_exe.display(),
-        work_dir.display()
-    );
-    let _ = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
-        .status();
-}
-
-fn remove_shortcuts() {
-    let start_menu = PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()))
-        .join(r"Microsoft\Windows\Start Menu\Programs\QuickUp");
-    let desktop_lnk = PathBuf::from(std::env::var("PUBLIC").unwrap_or_else(|_| r"C:\Users\Public".into()))
-        .join(r"Desktop\QuickUp.lnk");
-    let _ = fs::remove_dir_all(start_menu);
-    let _ = fs::remove_file(desktop_lnk);
-}
-
-fn register_add_remove_programs(dir: &Path, launcher_exe: &Path, uninstall_exe: &Path) {
-    let key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\QuickUp";
-    let uninst = format!("\"{}\" --uninstall", uninstall_exe.display());
-    for (name, val) in [
-        ("DisplayName", "QuickUp 快速启动器".to_string()),
-        ("DisplayVersion", APP_VERSION.to_string()),
-        ("Publisher", "Nookloom".to_string()),
-        ("InstallLocation", dir.display().to_string()),
-        ("DisplayIcon", launcher_exe.display().to_string()),
-        ("UninstallString", uninst),
-    ] {
-        let _ = Command::new("reg.exe")
-            .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", &val, "/f"])
-            .status();
-    }
-}
-
-fn wait_enter(prompt: &str) {
-    print!("{prompt}");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    let _ = io::stdin().read_line(&mut line);
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
