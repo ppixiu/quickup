@@ -12,14 +12,17 @@ fn main() {
         embed_resource::compile("app.rc", embed_resource::NONE)
             .manifest_optional()
             .unwrap();
-        let manifest_path = std::env::current_dir()
-            .expect("获取当前目录失败")
-            .join("app.manifest");
-        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
-        println!(
-            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
-            manifest_path.display()
-        );
+        // Release 安装程序嵌入 UAC 提权/ComCtl32/高分屏清单；Debug 测试二进制免提权以支持直接 cargo test
+        if std::env::var("PROFILE").as_deref() == Ok("release") {
+            let manifest_path = std::env::current_dir()
+                .expect("获取当前目录失败")
+                .join("app.manifest");
+            println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
+            println!(
+                "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+                manifest_path.display()
+            );
+        }
     }
 }

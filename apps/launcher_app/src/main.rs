@@ -33,6 +33,15 @@ type FullWindowSlot =
     Rc<RefCell<Option<(AnyWindowHandle, Entity<FullWindowView>, Option<platform_win::NativeHwnd>)>>>;
 
 fn main() -> Result<()> {
+    // 0. 全局单实例互斥锁：若已有 QuickUp 运行，自动唤起原实例快搜框并静默退出，杜绝双开
+    let Some(single_guard) = platform_win::SingleInstanceGuard::acquire_or_wake_existing() else {
+        return Ok(());
+    };
+    let (wake_tx, wake_rx) = flume::unbounded::<()>();
+    single_guard.spawn_wake_listener(move || {
+        let _ = wake_tx.send(());
+    });
+
     // 1. 解析 Standard / Portable 路径并初始化引擎
     let exe_dir = std::env::current_exe()?
         .parent()
@@ -170,7 +179,7 @@ fn main() -> Result<()> {
                 })
             };
 
-            // 预创建无边框顶层快搜框
+            // 预创建无边框顶层快搜框（先隐藏初始化，待 Win32 样式与托盘弹窗全部就绪后再统一单次显示，杜绝启动连弹两次）
             let bounds = Bounds::centered(None, size(px(680.), px(460.)), cx);
             let show_on_boot = !cfg.general.silent_tray_start;
             let qb_engine = engine.clone();
@@ -181,8 +190,8 @@ fn main() -> Result<()> {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: None,
                     kind: WindowKind::PopUp,
-                    focus: show_on_boot,
-                    show: show_on_boot,
+                    focus: false,
+                    show: false,
                     is_resizable: false,
                     ..Default::default()
                 },
@@ -277,6 +286,22 @@ fn main() -> Result<()> {
                     });
                 }
 
+                // 监听二次启动单实例唤醒信号：直接前置弹出快搜框（不切换隐藏）
+                let qb_win_for_wake = qb_window;
+                let qb_view_for_wake = qb_view.clone();
+                cx.spawn(async move |cx| {
+                    while wake_rx.recv_async().await.is_ok() {
+                        if let Some(h) = qb_hwnd {
+                            let _ = platform_win::show_and_focus_window(h);
+                            let _ = qb_win_for_wake.update(cx, |_, window, cx| {
+                                window.activate_window();
+                                qb_view_for_wake.update(cx, |view, cx| view.on_show(window, cx));
+                            });
+                        }
+                    }
+                })
+                .detach();
+
                 // 监听美化托盘弹窗的“显示/隐藏快搜框”回调
                 let qb_win_for_tm = qb_window;
                 let qb_view_for_tm = qb_view.clone();
@@ -346,16 +371,17 @@ fn main() -> Result<()> {
 
     // 主循环退出后再次兜底通知内置索引服务优雅退出，杜绝后台残留进程
     engine_for_shutdown.shutdown_index_service();
+    drop(single_guard);
     Ok(())
 }
 
-/// 创建单实例设置窗口的异步任务（侧边栏双栏布局采用更宽敞的 780x560 默认尺寸）
+/// 创建单实例设置窗口的异步任务（侧边栏双栏布局采用宽敞的 860x620 默认尺寸，杜绝卡片溢出）
 fn create_settings_window_task(
     engine: Arc<LauncherEngine>,
     sys_handle: platform_win::SystemThreadHandle,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<SettingsView>)>> {
-    let bounds = Bounds::centered(None, size(px(780.), px(560.)), cx);
+    let bounds = Bounds::centered(None, size(px(860.), px(620.)), cx);
     gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

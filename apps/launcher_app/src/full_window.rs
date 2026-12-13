@@ -20,7 +20,7 @@ use launcher_core::{ItemKind, SearchAction};
 use launcher_protocol::{FileHit, SearchResponse, SearchScope, SortMode};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PAGE_SIZE: usize = 100;
 
@@ -59,6 +59,8 @@ pub struct FullWindowView {
     preview_gen: u64,
     _preview_task: Option<Task<()>>,
     context_menu: Option<(ActionContext, Point<Pixels>, Vec<ContextAction>)>,
+    /// 最近一次打开路径防重入节流记录，避免双事件导致连续打开两次
+    last_launch: Option<(String, Instant)>,
     backend_status: FileBackendStatus,
     notice: Option<SharedString>,
     open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
@@ -128,6 +130,7 @@ impl FullWindowView {
             preview_gen: 0,
             _preview_task: None,
             context_menu: None,
+            last_launch: None,
             backend_status,
             notice: None,
             open_settings_cb,
@@ -287,8 +290,16 @@ impl FullWindowView {
         }));
     }
 
-    fn open_selected(&self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(hit) = self.hits.get(self.selected_index) {
+            let now = Instant::now();
+            if let Some((prev_path, prev_at)) = &self.last_launch
+                && prev_path == &hit.full_path
+                && now.duration_since(*prev_at) < Duration::from_millis(350)
+            {
+                return;
+            }
+            self.last_launch = Some((hit.full_path.clone(), now));
             let path = PathBuf::from(&hit.full_path);
             cx.background_executor()
                 .spawn(async move {
@@ -564,6 +575,10 @@ impl Render for FullWindowView {
                 }
             }))
             .on_action(cx.listener(|this, _: &FullOpenSelected, window, cx| {
+                // 输入框聚焦时已由 InputEvent::PressEnter 触发，跳过重复执行防连开两次
+                if this.input.read(cx).focus_handle(cx).is_focused(window) {
+                    return;
+                }
                 this.open_selected(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FullRevealSelected, window, cx| {

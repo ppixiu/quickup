@@ -14,8 +14,8 @@ use launcher_core::engine::{FileBackendStatus, LauncherEngine};
 use platform_win::{NativeHwnd, SystemThreadHandle};
 use std::sync::Arc;
 
-pub const TRAY_MENU_W: f32 = 252.;
-pub const TRAY_MENU_H: f32 = 316.;
+pub const TRAY_MENU_W: f32 = 286.;
+pub const TRAY_MENU_H: f32 = 368.;
 
 pub struct TrayMenuView {
     engine: Arc<LauncherEngine>,
@@ -131,8 +131,11 @@ impl Render for TrayMenuView {
             let icon_fg: Hsla = if danger { rgb(0xef4444).into() } else { cx.theme().primary };
             h_flex()
                 .id(id)
+                .w_full()
+                .min_w_0()
                 .px_2p5()
-                .py_2()
+                .py_1p5()
+                .gap_2()
                 .rounded_md()
                 .justify_between()
                 .items_center()
@@ -146,17 +149,20 @@ impl Render for TrayMenuView {
                 })
                 .child(
                     h_flex()
-                        .gap_2p5()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
                         .items_center()
                         .child(Icon::new(icon).size(px(15.)).text_color(icon_fg))
-                        .child(div().text_sm().text_color(fg).child(label)),
+                        .child(div().text_sm().text_color(fg).truncate().child(label)),
                 )
-                .children(hint.map(|h| render_keycap(&h, cx)))
+                .children(hint.map(|h| div().flex_shrink_0().child(render_keycap(&h, cx))))
         };
 
         v_flex()
             .id("tray-menu-root")
             .size_full()
+            .overflow_hidden()
             .p_2()
             .gap_1()
             .bg(cx.theme().background)

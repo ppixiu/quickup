@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "capture_ocr"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "image",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "clipboard"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1767,7 +1767,7 @@ dependencies = [
 
 [[package]]
 name = "file_index"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3905,7 +3905,7 @@ checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
 
 [[package]]
 name = "index_service"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "directories",
@@ -4259,7 +4259,7 @@ dependencies = [
 
 [[package]]
 name = "launcher_app"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -4277,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "launcher_core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "directories",
@@ -4294,7 +4294,7 @@ dependencies = [
 
 [[package]]
 name = "launcher_protocol"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bincode",
@@ -5773,7 +5773,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform_win"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "flume 0.11.1",

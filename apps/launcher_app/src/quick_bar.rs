@@ -16,7 +16,7 @@ use launcher_core::{ItemKind, SearchAction, SearchItem};
 use platform_win::NativeHwnd;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 gpui_kit::actions!(
     quick_bar,
@@ -56,6 +56,8 @@ pub struct QuickBarView {
     armed_clear_on_delete: bool,
     /// 右键浮层上下文菜单状态 `(目标上下文, 弹出坐标, 过滤后动作列表)`
     context_menu: Option<(ActionContext, Point<Pixels>, Vec<ContextAction>)>,
+    /// 最近一次启动记录 `(目标 ID, 时间戳)`，350ms 内防键盘/事件重入导致重复打开
+    last_launch: Option<(String, Instant)>,
     hwnd: Option<NativeHwnd>,
     open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
     open_full_cb: Arc<dyn Fn(String) + Send + Sync>,
@@ -121,6 +123,7 @@ impl QuickBarView {
             _search_task: None,
             armed_clear_on_delete: false,
             context_menu: None,
+            last_launch: None,
             hwnd,
             open_settings_cb,
             open_full_cb,
@@ -238,6 +241,14 @@ impl QuickBarView {
         let Some(item) = self.items.get(idx).cloned() else {
             return;
         };
+        let now = Instant::now();
+        if let Some((prev_id, prev_at)) = &self.last_launch
+            && prev_id == &item.id
+            && now.duration_since(*prev_at) < Duration::from_millis(350)
+        {
+            return;
+        }
+        self.last_launch = Some((item.id.clone(), now));
         let query = self.input.read(cx).value().to_string();
 
         // 打开文件/程序涉及 Win32 ShellExecuteW，先立即隐藏窗口再投递至后台线程，杜绝主线程阻塞与重入报错
@@ -327,6 +338,10 @@ impl Render for QuickBarView {
                 }
             }))
             .on_action(cx.listener(|this, _: &ConfirmSelected, window, cx| {
+                // 输入框聚焦时已由 InputEvent::PressEnter 单点提交（兼容中文 IME 上屏），此处跳过防双开
+                if this.input.read(cx).focus_handle(cx).is_focused(window) {
+                    return;
+                }
                 this.confirm_selected(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissQuickBar, _, cx| {

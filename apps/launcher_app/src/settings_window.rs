@@ -612,6 +612,7 @@ impl Render for SettingsView {
         h_flex()
             .id("settings-root")
             .size_full()
+            .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_sidebar(cx))
@@ -619,9 +620,12 @@ impl Render for SettingsView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
+                    .min_h_0()
                     .h_full()
+                    .overflow_hidden()
                     .child(
                         v_flex()
+                            .flex_shrink_0()
                             .px_5()
                             .py_3p5()
                             .gap_0p5()
@@ -631,16 +635,24 @@ impl Render for SettingsView {
                             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tab.subtitle())),
                     )
                     .child(
+                        // 外层锁定弹性高度与宽度裁剪，内层挂纵向滚动条与 padding，彻底杜绝内容溢出与底部被挤出
                         div()
-                            .id("settings-page-scroll")
                             .flex_1()
                             .min_h_0()
-                            .p_5()
-                            .overflow_y_scrollbar()
-                            .child(page_content),
+                            .min_w_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("settings-page-scroll")
+                                    .size_full()
+                                    .overflow_y_scrollbar()
+                                    .child(v_flex().w_full().min_w_0().p_5().child(page_content)),
+                            ),
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .px_5()
                             .py_3()
                             .bg(cx.theme().secondary.opacity(0.28))

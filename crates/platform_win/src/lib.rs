@@ -9,6 +9,7 @@ pub mod drives;
 pub mod hotkey;
 pub mod icon_extract;
 pub mod shell;
+pub mod single_instance;
 pub mod system_thread;
 pub mod window;
 
@@ -26,6 +27,7 @@ pub use shell::{
     copy_text_to_clipboard, launch_elevated, open_with_default_app, reveal_in_explorer,
     run_as_admin, show_file_properties, trim_process_working_set,
 };
+pub use single_instance::SingleInstanceGuard;
 pub use system_thread::{HotkeyRecordEvent, SystemThreadHandle, spawn_system_thread};
 pub use window::{
     configure_quick_bar_window, force_foreground, hide_window, is_window_visible,

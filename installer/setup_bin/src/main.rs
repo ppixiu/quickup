@@ -1,13 +1,16 @@
 #![windows_subsystem = "windows"]
-//! QuickUp Windows 图形化安装与卸载向导（v1.0.1）
+//! QuickUp Windows 图形化安装与卸载向导（v1.0.2）
 //!
 //! 纯原生 Win32 现代控件界面（ComCtl32 v6 + PerMonitorV2 High-DPI + 微软雅黑字体），
 //! 全程无黑框，支持自定义安装路径浏览、服务/快捷方式复选框配置、实时进度条与静默参数 `--silent`。
 
 mod ops;
 
-use ops::{APP_VERSION, InstallOptions, default_install_dir, pick_install_folder, to_wide};
-use std::path::PathBuf;
+use ops::{
+    APP_VERSION, ExistingInstall, InstallOptions, UpgradeStrategy, decide_upgrade_strategy,
+    default_install_dir, detect_existing_install, pick_install_folder, to_wide,
+};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -43,18 +46,23 @@ const ID_CHK_DESKTOP: usize = 105;
 const ID_CHK_LAUNCH: usize = 106;
 const ID_ACTION_BTN: usize = 107;
 const ID_CANCEL_BTN: usize = 108;
+const ID_CHK_CLEAN_OLD: usize = 109;
 
+const EN_CHANGE_CODE: usize = 0x0300;
 const WM_APP_PROGRESS: u32 = WM_APP + 10;
 const WM_APP_DONE: u32 = WM_APP + 11;
 
 struct UiState {
     uninstall_mode: bool,
+    existing_install: Option<ExistingInstall>,
     busy: bool,
     finished: bool,
     dpi: i32,
     hwnd: HWND,
+    upgrade_label: HWND,
     path_edit: HWND,
     browse_btn: HWND,
+    chk_clean_old: HWND,
     chk_service: HWND,
     chk_startmenu: HWND,
     chk_desktop: HWND,
@@ -89,9 +97,18 @@ fn main() {
         let res = if uninstall_mode {
             ops::run_uninstall(|_, _| {})
         } else {
+            let existing = detect_existing_install();
+            let target_dir = existing
+                .as_ref()
+                .map(|e| e.install_dir.clone())
+                .unwrap_or_else(default_install_dir);
+            let strategy = decide_upgrade_strategy(existing.as_ref(), &target_dir);
+            let uninstall_first = matches!(strategy, UpgradeStrategy::UninstallThenInstall { .. });
             ops::run_install(
                 &InstallOptions {
-                    install_dir: default_install_dir(),
+                    install_dir: target_dir,
+                    existing_install: existing,
+                    uninstall_existing_first: uninstall_first,
                     install_service: true,
                     create_start_menu: true,
                     create_desktop: true,
@@ -176,8 +193,8 @@ fn run_gui(uninstall_mode: bool) {
         };
         RegisterClassExW(&wc);
 
-        let w = s(560, dpi);
-        let h = s(if uninstall_mode { 315 } else { 425 }, dpi);
+        let w = s(580, dpi);
+        let h = s(if uninstall_mode { 315 } else { 478 }, dpi);
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
         let x = ((sx - w) / 2).max(0);
@@ -252,9 +269,11 @@ unsafe fn init_controls(hwnd: HWND, hinst: HINSTANCE, dpi: i32, uninstall_mode: 
     let font_sub = create_font(13, 400, dpi);
     let sc = |v: i32| s(v, dpi);
     let left = sc(24);
-    let full_w = sc(496);
+    let full_w = sc(516);
+    let existing_install = if uninstall_mode { None } else { detect_existing_install() };
 
-    let (mut path_edit, mut browse_btn) = (HWND::default(), HWND::default());
+    let (mut upgrade_label, mut path_edit, mut browse_btn, mut chk_clean_old) =
+        (HWND::default(), HWND::default(), HWND::default(), HWND::default());
     let (mut chk_service, mut chk_startmenu, mut chk_desktop, mut chk_launch) =
         (HWND::default(), HWND::default(), HWND::default(), HWND::default());
 
@@ -269,29 +288,47 @@ unsafe fn init_controls(hwnd: HWND, hinst: HINSTANCE, dpi: i32, uninstall_mode: 
         }
         sc(166)
     } else {
-        let def_dir = default_install_dir().display().to_string();
+        let init_dir = existing_install
+            .as_ref()
+            .map(|e| e.install_dir.clone())
+            .unwrap_or_else(default_install_dir);
+        let init_dir_str = init_dir.display().to_string();
+        let (banner_note, check_clean, has_old) = format_strategy_ui(existing_install.as_ref(), &init_dir);
         unsafe {
-            make_ctrl(hwnd, hinst, "STATIC", "安装目标文件夹：", WINDOW_STYLE(0), WINDOW_EX_STYLE(0), (left, sc(98), sc(180), sc(20)), 0, font_ui);
-            path_edit = make_ctrl(hwnd, hinst, "EDIT", &def_dir, WS_TABSTOP | WS_BORDER | WINDOW_STYLE(0x0080), WINDOW_EX_STYLE(0), (left, sc(122), sc(402), sc(28)), ID_PATH_EDIT, font_ui);
-            browse_btn = make_ctrl(hwnd, hinst, "BUTTON", "浏览...", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), (left + sc(410), sc(121), sc(86), sc(30)), ID_BROWSE_BTN, font_ui);
+            upgrade_label = make_ctrl(hwnd, hinst, "STATIC", &banner_note, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), (left, sc(92), full_w, sc(36)), 0, font_ui);
+            make_ctrl(hwnd, hinst, "STATIC", "安装目标文件夹：", WINDOW_STYLE(0), WINDOW_EX_STYLE(0), (left, sc(134), sc(180), sc(20)), 0, font_ui);
+            path_edit = make_ctrl(hwnd, hinst, "EDIT", &init_dir_str, WS_TABSTOP | WS_BORDER | WINDOW_STYLE(0x0080), WINDOW_EX_STYLE(0), (left, sc(158), sc(422), sc(28)), ID_PATH_EDIT, font_ui);
+            browse_btn = make_ctrl(hwnd, hinst, "BUTTON", "浏览...", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), (left + sc(430), sc(157), sc(86), sc(30)), ID_BROWSE_BTN, font_ui);
 
             let chk_style = WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
-            chk_service = make_ctrl(hwnd, hinst, "BUTTON", "注册并启动 NTFS 实时索引系统服务（推荐，主程序常驻 ~20MB）", chk_style, WINDOW_EX_STYLE(0), (left, sc(162), full_w, sc(24)), ID_CHK_SERVICE, font_ui);
-            chk_startmenu = make_ctrl(hwnd, hinst, "BUTTON", "创建开始菜单快捷方式", chk_style, WINDOW_EX_STYLE(0), (left, sc(190), sc(220), sc(24)), ID_CHK_STARTMENU, font_ui);
-            chk_desktop = make_ctrl(hwnd, hinst, "BUTTON", "创建桌面快捷方式", chk_style, WINDOW_EX_STYLE(0), (left + sc(240), sc(190), sc(220), sc(24)), ID_CHK_DESKTOP, font_ui);
-            chk_launch = make_ctrl(hwnd, hinst, "BUTTON", "安装完成后以普通用户权限立即启动 QuickUp", chk_style, WINDOW_EX_STYLE(0), (left, sc(218), full_w, sc(24)), ID_CHK_LAUNCH, font_ui);
+            chk_clean_old = make_ctrl(hwnd, hinst, "BUTTON", "安装前先卸载原位置旧版本（跨大版本或变更安装路径时自动勾选）", chk_style, WINDOW_EX_STYLE(0), (left, sc(196), full_w, sc(24)), ID_CHK_CLEAN_OLD, font_ui);
+            chk_service = make_ctrl(hwnd, hinst, "BUTTON", "注册并启动 NTFS 实时索引系统服务（推荐，主程序常驻 ~20MB）", chk_style, WINDOW_EX_STYLE(0), (left, sc(224), full_w, sc(24)), ID_CHK_SERVICE, font_ui);
+            chk_startmenu = make_ctrl(hwnd, hinst, "BUTTON", "创建开始菜单快捷方式", chk_style, WINDOW_EX_STYLE(0), (left, sc(252), sc(220), sc(24)), ID_CHK_STARTMENU, font_ui);
+            chk_desktop = make_ctrl(hwnd, hinst, "BUTTON", "创建桌面快捷方式", chk_style, WINDOW_EX_STYLE(0), (left + sc(240), sc(252), sc(220), sc(24)), ID_CHK_DESKTOP, font_ui);
+            chk_launch = make_ctrl(hwnd, hinst, "BUTTON", "安装完成后以普通用户权限立即启动 QuickUp", chk_style, WINDOW_EX_STYLE(0), (left, sc(280), full_w, sc(24)), ID_CHK_LAUNCH, font_ui);
 
+            SendMessageW(chk_clean_old, BM_SETCHECK, Some(WPARAM(usize::from(check_clean))), Some(LPARAM(0)));
+            set_ctrl_enabled(chk_clean_old, has_old);
             for chk in [chk_service, chk_startmenu, chk_desktop, chk_launch] {
                 SendMessageW(chk, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
             }
         }
-        sc(260)
+        sc(318)
     };
 
     let status_init = if uninstall_mode {
         "准备就绪，点击“确认卸载”移除程序与系统服务"
+    } else if existing_install.is_some() {
+        "已自动识别原安装位置，点击按钮开始升级部署"
     } else {
         "准备就绪，点击“立即安装”开始部署"
+    };
+    let act_txt = if uninstall_mode {
+        "确认卸载"
+    } else if existing_install.is_some() {
+        "立即升级"
+    } else {
+        "立即安装"
     };
     let (progress_bar, status_label, action_btn, cancel_btn) = unsafe {
         let st = make_ctrl(hwnd, hinst, "STATIC", status_init, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), (left, progress_y, full_w, sc(20)), 0, font_ui);
@@ -299,21 +336,23 @@ unsafe fn init_controls(hwnd: HWND, hinst: HINSTANCE, dpi: i32, uninstall_mode: 
         let pb = make_ctrl(hwnd, hinst, &pb_cls, "", WINDOW_STYLE(0), WINDOW_EX_STYLE(0), (left, progress_y + sc(26), full_w, sc(18)), 0, HFONT::default());
         SendMessageW(pb, PBM_SETRANGE32, Some(WPARAM(0)), Some(LPARAM(100)));
 
-        let btn_y = progress_y + sc(62);
-        let act_txt = if uninstall_mode { "确认卸载" } else { "立即安装" };
-        let act = make_ctrl(hwnd, hinst, "BUTTON", act_txt, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), (left + full_w - sc(206), btn_y, sc(102), sc(34)), ID_ACTION_BTN, font_ui);
+        let btn_y = progress_y + sc(60);
+        let act = make_ctrl(hwnd, hinst, "BUTTON", act_txt, WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), (left + full_w - sc(214), btn_y, sc(110), sc(34)), ID_ACTION_BTN, font_ui);
         let cancel = make_ctrl(hwnd, hinst, "BUTTON", "取消", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), WINDOW_EX_STYLE(0), (left + full_w - sc(94), btn_y, sc(94), sc(34)), ID_CANCEL_BTN, font_ui);
         (pb, st, act, cancel)
     };
 
     let _ = UI.set(Mutex::new(UiState {
         uninstall_mode,
+        existing_install,
         busy: false,
         finished: false,
         dpi,
         hwnd,
+        upgrade_label,
         path_edit,
         browse_btn,
+        chk_clean_old,
         chk_service,
         chk_startmenu,
         chk_desktop,
@@ -387,6 +426,58 @@ unsafe fn paint_banner(hwnd: HWND, state: &UiState) {
     }
 }
 
+/// 根据检测到的旧版本与当前目标路径生成向导策略文案与默认勾选状态
+fn format_strategy_ui(existing: Option<&ExistingInstall>, target_dir: &Path) -> (String, bool, bool) {
+    match decide_upgrade_strategy(existing, target_dir) {
+        UpgradeStrategy::FreshInstall => (
+            format!("未检测到本机旧版本，将全新安装 QuickUp v{APP_VERSION}。"),
+            false,
+            false,
+        ),
+        UpgradeStrategy::InPlaceUpgrade { prev_version } => (
+            format!("检测到已安装 QuickUp {prev_version}（目录一致）→ 将直接原地覆盖升级，完整保留配置与数据。"),
+            false,
+            true,
+        ),
+        UpgradeStrategy::UninstallThenInstall { prev_version, reason, .. } => (
+            format!("检测到已安装 QuickUp {prev_version} → {reason}。"),
+            true,
+            true,
+        ),
+    }
+}
+
+/// 当用户修改安装路径时，动态重算升级策略并同步刷新提示与复选框状态
+fn refresh_upgrade_ui() {
+    let Some(m) = UI.get() else { return };
+    let Ok(st) = m.lock() else { return };
+    if st.uninstall_mode || st.busy || st.path_edit.0.is_null() {
+        return;
+    }
+    let dir_text = unsafe { read_edit_text(st.path_edit) };
+    let target = if dir_text.is_empty() {
+        default_install_dir()
+    } else {
+        PathBuf::from(dir_text)
+    };
+    let (note, check_clean, has_old) = format_strategy_ui(st.existing_install.as_ref(), &target);
+    let note_w = to_wide(&note);
+    let btn_txt = if !has_old {
+        "立即安装"
+    } else if check_clean {
+        "卸载并升级"
+    } else {
+        "原地升级"
+    };
+    let btn_w = to_wide(btn_txt);
+    unsafe {
+        let _ = SetWindowTextW(st.upgrade_label, PCWSTR(note_w.as_ptr()));
+        SendMessageW(st.chk_clean_old, BM_SETCHECK, Some(WPARAM(usize::from(check_clean))), Some(LPARAM(0)));
+        set_ctrl_enabled(st.chk_clean_old, has_old);
+        let _ = SetWindowTextW(st.action_btn, PCWSTR(btn_w.as_ptr()));
+    }
+}
+
 fn start_background_worker() {
     let (uninstall_mode, hwnd_raw, opts) = {
         let mut st = UI.get().unwrap().lock().unwrap();
@@ -401,6 +492,9 @@ fn start_background_worker() {
         };
         let opts = InstallOptions {
             install_dir,
+            existing_install: st.existing_install.clone(),
+            uninstall_existing_first: st.existing_install.is_some()
+                && unsafe { is_checked(st.chk_clean_old) },
             install_service: unsafe { is_checked(st.chk_service) },
             create_start_menu: unsafe { is_checked(st.chk_startmenu) },
             create_desktop: unsafe { is_checked(st.chk_desktop) },
@@ -408,7 +502,7 @@ fn start_background_worker() {
         };
         st.busy = true;
         unsafe {
-            for h in [st.path_edit, st.browse_btn, st.chk_service, st.chk_startmenu, st.chk_desktop, st.chk_launch, st.action_btn, st.cancel_btn] {
+            for h in [st.path_edit, st.browse_btn, st.chk_clean_old, st.chk_service, st.chk_startmenu, st.chk_desktop, st.chk_launch, st.action_btn, st.cancel_btn] {
                 set_ctrl_enabled(h, false);
             }
         }
@@ -472,7 +566,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
+            let notify_code = (wparam.0 >> 16) & 0xFFFF;
             match id {
+                ID_PATH_EDIT if notify_code == EN_CHANGE_CODE => {
+                    refresh_upgrade_ui();
+                    return LRESULT(0);
+                }
                 ID_BROWSE_BTN => {
                     if let Some(folder) = pick_install_folder(hwnd) {
                         let text = to_wide(&folder.display().to_string());
@@ -481,6 +580,7 @@ unsafe extern "system" fn wnd_proc(
                         {
                             unsafe { let _ = SetWindowTextW(st.path_edit, PCWSTR(text.as_ptr())); }
                         }
+                        refresh_upgrade_ui();
                     }
                     return LRESULT(0);
                 }
@@ -528,6 +628,7 @@ unsafe extern "system" fn wnd_proc(
                         for h in [st.path_edit, st.browse_btn, st.chk_service, st.chk_startmenu, st.chk_desktop, st.chk_launch, st.action_btn, st.cancel_btn] {
                             set_ctrl_enabled(h, true);
                         }
+                        set_ctrl_enabled(st.chk_clean_old, st.existing_install.is_some());
                     }
                 }
                 Some((st.uninstall_mode, res))
@@ -540,7 +641,7 @@ unsafe extern "system" fn wnd_proc(
                         let msg = to_wide(if uninstall_mode {
                             "QuickUp 与索引服务已卸载完成。"
                         } else {
-                            "QuickUp v1.0.1 安装成功！\n已部署至目标目录并完成配置。"
+                            "QuickUp v1.0.2 安装成功！\n已部署至目标目录并完成配置。"
                         });
                         let cap = to_wide("QuickUp 安装向导");
                         unsafe { MessageBoxW(Some(hwnd), PCWSTR(msg.as_ptr()), PCWSTR(cap.as_ptr()), MB_OK | MB_ICONINFORMATION) };

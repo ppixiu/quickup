@@ -14,6 +14,9 @@ use gpui_kit::*;
 
 fn setting_card(cx: &App) -> Div {
     v_flex()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .gap_3()
         .p_4()
         .rounded_lg()
@@ -32,6 +35,9 @@ fn render_toggle_row(
 ) -> AnyElement {
     h_flex()
         .id(id)
+        .w_full()
+        .min_w_0()
+        .gap_3()
         .px_3()
         .py_2p5()
         .rounded_md()
@@ -56,7 +62,7 @@ fn render_toggle_row(
         )
         .child(
             h_flex()
-                .ml_3()
+                .flex_shrink_0()
                 .w(px(38.))
                 .h(px(22.))
                 .p(px(2.))
@@ -176,6 +182,9 @@ fn render_hotkey_card(
         .child(
             h_flex()
                 .id("hotkey-recorder")
+                .w_full()
+                .min_w_0()
+                .gap_2()
                 .on_click(cx.listener(|this, _, _, cx| this.start_recording(cx)))
                 .px_3p5()
                 .py_2p5()
@@ -187,11 +196,11 @@ fn render_hotkey_card(
                 .items_center()
                 .cursor_pointer()
                 .child(if is_recording {
-                    div().text_sm().font_medium().text_color(cx.theme().primary).child("正在监听按键（支持组合键或双击 Ctrl/Alt/Shift）...").into_any_element()
+                    div().flex_1().min_w_0().text_sm().font_medium().text_color(cx.theme().primary).truncate().child("正在监听按键（支持组合键或双击 Ctrl/Alt/Shift）...").into_any_element()
                 } else {
                     render_keycap(&current_hk, cx)
                 })
-                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                .child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(
                     if is_recording { "按 Esc 或再次点击取消" } else { "点击开始录制" },
                 )),
         )
@@ -319,6 +328,9 @@ pub(crate) fn render_index_scope_page(
                     );
                     h_flex()
                         .id(("drive-row", i))
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
                         .px_3()
                         .py_2p5()
                         .rounded_md()
@@ -331,12 +343,15 @@ pub(crate) fn render_index_scope_page(
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_drive(&drive_key, cx)))
                         .child(
                             v_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .gap_0p5()
-                                .child(div().text_sm().font_medium().child(title))
-                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(meta)),
+                                .child(div().text_sm().font_medium().truncate().child(title))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(meta)),
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .w(px(38.))
                                 .h(px(22.))
                                 .p(px(2.))
@@ -374,6 +389,9 @@ pub(crate) fn render_index_scope_page(
                 } else {
                     v_flex().gap_1p5().children(view.index_scope.custom_dirs.iter().enumerate().map(|(i, dir)| {
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
                             .px_3()
                             .py_1p5()
                             .rounded_md()
@@ -382,7 +400,7 @@ pub(crate) fn render_index_scope_page(
                             .border_color(cx.theme().border)
                             .justify_between()
                             .items_center()
-                            .child(h_flex().gap_2().items_center().min_w_0().child(Icon::new(IconName::Folder).size(px(14.)).text_color(rgb(0xf59e0b))).child(div().text_xs().truncate().child(dir.clone())))
+                            .child(h_flex().flex_1().min_w_0().gap_2().items_center().child(Icon::new(IconName::Folder).size(px(14.)).text_color(rgb(0xf59e0b))).child(div().flex_1().min_w_0().text_xs().truncate().child(dir.clone())))
                             .child(Button::new(("rm-cdir", i)).small().label("移除").on_click(cx.listener(move |this, _, _, cx| {
                                 if i < this.index_scope.custom_dirs.len() { this.index_scope.custom_dirs.remove(i); cx.notify(); }
                             })))
@@ -463,6 +481,9 @@ pub(crate) fn render_rules_page(
                 } else {
                     v_flex().gap_1p5().children(view.excludes.paths.iter().enumerate().map(|(i, p)| {
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
                             .px_3()
                             .py_1p5()
                             .rounded_md()
@@ -471,7 +492,7 @@ pub(crate) fn render_rules_page(
                             .border_color(cx.theme().border)
                             .justify_between()
                             .items_center()
-                            .child(div().text_xs().truncate().child(p.clone()))
+                            .child(div().flex_1().min_w_0().text_xs().truncate().child(p.clone()))
                             .child(Button::new(("rm-ex-path", i)).small().label("移除").on_click(cx.listener(move |this, _, _, cx| {
                                 if i < this.excludes.paths.len() { this.excludes.paths.remove(i); cx.notify(); }
                             })))
@@ -593,11 +614,12 @@ pub(crate) fn render_appearance_page(
             setting_card(cx)
                 .child(div().text_sm().font_semibold().child("外观主题模式（点击即时预览）"))
                 .child(
-                    h_flex().gap_2p5().children(mode_cards.into_iter().map(|(mode, title, desc, c1, c2)| {
+                    h_flex().w_full().min_w_0().gap_2p5().children(mode_cards.into_iter().map(|(mode, title, desc, c1, c2)| {
                         let active = mode == current_mode;
                         v_flex()
                             .id(("theme-card", mode as usize))
                             .flex_1()
+                            .min_w_0()
                             .p_3()
                             .gap_2()
                             .rounded_lg()

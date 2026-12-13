@@ -126,34 +126,61 @@ pub fn is_window_visible(handle: NativeHwnd) -> bool {
     }
 }
 
-/// 在指定屏幕坐标附近展示置顶弹窗（自动避开任务栏并钳制在工作区边界内，专供美化托盘菜单使用）
-pub fn show_popup_at(handle: NativeHwnd, cursor_x: i32, cursor_y: i32, width: i32, height: i32) -> Result<()> {
+/// 在指定屏幕坐标附近展示置顶弹窗（按真实物理像素尺寸 + 所在显示器工作区精准定位，杜绝 DPI 溢出）
+pub fn show_popup_at(handle: NativeHwnd, cursor_x: i32, cursor_y: i32, fallback_w: i32, fallback_h: i32) -> Result<()> {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        };
         use windows::Win32::UI::WindowsAndMessaging::{
-            SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+            GetWindowRect, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            SystemParametersInfoW,
         };
-
-        let mut work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&mut work as *mut RECT).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-
-        let margin = 8;
-        let x = (cursor_x - width / 2).clamp(work.left + margin, (work.right - width - margin).max(work.left));
-        // 若点击位于屏幕下半区（任务栏在底部），弹窗紧贴光标上方展开
-        let preferred_y = if cursor_y > (work.top + work.bottom) / 2 {
-            cursor_y - height - 10
-        } else {
-            cursor_y + 10
-        };
-        let y = preferred_y.clamp(work.top + margin, (work.bottom - height - margin).max(work.top));
 
         let hwnd = as_hwnd(handle);
+        // 优先取窗口真实物理像素矩形，彻底避免高 DPI 下逻辑尺寸与物理尺寸错位导致裁切溢出
+        let mut win_rc = RECT::default();
+        let (width, height) = if GetWindowRect(hwnd, &mut win_rc).is_ok()
+            && win_rc.right > win_rc.left
+            && win_rc.bottom > win_rc.top
+        {
+            (win_rc.right - win_rc.left, win_rc.bottom - win_rc.top)
+        } else {
+            (fallback_w, fallback_h)
+        };
+
+        // 获取光标所在显示器的工作区（自动避开任务栏并原生支持多屏不同 DPI）
+        let mut work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let hmon = MonitorFromPoint(POINT { x: cursor_x, y: cursor_y }, MONITOR_DEFAULTTONEAREST);
+        let mut minfo = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut minfo).as_bool() {
+            work = minfo.rcWork;
+        } else {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut work as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+
+        let margin = 10;
+        let max_x = (work.right - width - margin).max(work.left + margin);
+        let x = (cursor_x - width / 2).clamp(work.left + margin, max_x);
+        // 若点击位于屏幕下半区（底部任务栏），弹窗紧贴工作区下缘/光标上方展开
+        let preferred_y = if cursor_y > (work.top + work.bottom) / 2 {
+            (cursor_y - height - 10).min(work.bottom - height - margin)
+        } else {
+            (cursor_y + 10).max(work.top + margin)
+        };
+        let max_y = (work.bottom - height - margin).max(work.top + margin);
+        let y = preferred_y.clamp(work.top + margin, max_y);
+
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -166,6 +193,6 @@ pub fn show_popup_at(handle: NativeHwnd, cursor_x: i32, cursor_y: i32, width: i3
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
     #[cfg(not(windows))]
-    let _ = (cursor_x, cursor_y, width, height);
+    let _ = (cursor_x, cursor_y, fallback_w, fallback_h);
     force_foreground(handle)
 }

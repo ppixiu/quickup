@@ -12,17 +12,42 @@ use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
-pub const APP_VERSION: &str = "1.0.1";
+pub const APP_VERSION: &str = "1.0.2";
 pub const SERVICE_NAME: &str = "QuickUpIndexService";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const LAUNCHER_BYTES: &[u8] = include_bytes!("../../../target/release/quickup.exe");
 const SERVICE_BYTES: &[u8] = include_bytes!("../../../target/release/quickup_index_service.exe");
 
+/// 已安装旧版 QuickUp 探测信息
+#[derive(Debug, Clone)]
+pub struct ExistingInstall {
+    pub install_dir: PathBuf,
+    pub version: String,
+    pub has_legacy_binary: bool,
+}
+
+/// 根据已安装版本与目标路径自动判定的部署策略
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeStrategy {
+    /// 未检测到旧版本，执行全新安装
+    FreshInstall,
+    /// 同目录且同主版本（平滑原地覆盖升级，保留配置与数据）
+    InPlaceUpgrade { prev_version: String },
+    /// 跨大版本、安装目录变更、旧架构残留或版本降级：先卸载旧版再全新安装
+    UninstallThenInstall {
+        prev_dir: PathBuf,
+        prev_version: String,
+        reason: &'static str,
+    },
+}
+
 /// 用户在图形界面上勾选的安装选项
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
     pub install_dir: PathBuf,
+    pub existing_install: Option<ExistingInstall>,
+    pub uninstall_existing_first: bool,
     pub install_service: bool,
     pub create_start_menu: bool,
     pub create_desktop: bool,
@@ -35,6 +60,98 @@ pub fn default_install_dir() -> PathBuf {
     PathBuf::from(pf).join("nookloom").join("quickup")
 }
 
+/// 自动检测本机是否已安装 QuickUp（先读 HKLM 卸载注册表，再兜底扫描标准与历史安装目录）
+pub fn detect_existing_install() -> Option<ExistingInstall> {
+    if let Some((dir, ver)) = read_uninstall_registry() {
+        let has_legacy = dir.join("launcher_app.exe").exists() || dir.join("index_service.exe").exists();
+        if dir.exists() || !ver.is_empty() {
+            return Some(ExistingInstall {
+                install_dir: dir,
+                version: if ver.is_empty() { "未知版本".to_string() } else { ver },
+                has_legacy_binary: has_legacy,
+            });
+        }
+    }
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+    for candidate in [
+        PathBuf::from(&pf).join("nookloom").join("quickup"),
+        PathBuf::from(&pf).join("QuickUp"),
+    ] {
+        let has_new = candidate.join("quickup.exe").exists();
+        let has_legacy = candidate.join("launcher_app.exe").exists();
+        if has_new || has_legacy {
+            return Some(ExistingInstall {
+                install_dir: candidate,
+                version: if has_legacy { "0.1.0 (旧版)".to_string() } else { "已安装版本".to_string() },
+                has_legacy_binary: has_legacy,
+            });
+        }
+    }
+    None
+}
+
+/// 按旧版信息与当前选定目录自动决策「直接原地升级」或「先卸载原程序再安装」
+pub fn decide_upgrade_strategy(
+    existing: Option<&ExistingInstall>,
+    target_dir: &Path,
+) -> UpgradeStrategy {
+    let Some(old) = existing else {
+        return UpgradeStrategy::FreshInstall;
+    };
+    let same_dir = normalize_path(&old.install_dir) == normalize_path(target_dir);
+    if !same_dir {
+        return UpgradeStrategy::UninstallThenInstall {
+            prev_dir: old.install_dir.clone(),
+            prev_version: old.version.clone(),
+            reason: "安装路径已变更，将先卸载原目录旧程序以防双份残留",
+        };
+    }
+    if old.has_legacy_binary {
+        return UpgradeStrategy::UninstallThenInstall {
+            prev_dir: old.install_dir.clone(),
+            prev_version: old.version.clone(),
+            reason: "检测到旧架构程序文件，将先彻底清理旧版再安装",
+        };
+    }
+    let cur = parse_semver(APP_VERSION);
+    let prev = parse_semver(&old.version);
+    match (prev, cur) {
+        (Some(p), Some(c)) if p.0 != c.0 => UpgradeStrategy::UninstallThenInstall {
+            prev_dir: old.install_dir.clone(),
+            prev_version: old.version.clone(),
+            reason: "跨大版本升级，推荐先卸载原版服务与程序再全新部署",
+        },
+        (Some(p), Some(c)) if p > c => UpgradeStrategy::UninstallThenInstall {
+            prev_dir: old.install_dir.clone(),
+            prev_version: old.version.clone(),
+            reason: "目标版本低于当前已安装版本，将先卸载原版再安装",
+        },
+        _ => UpgradeStrategy::InPlaceUpgrade {
+            prev_version: old.version.clone(),
+        },
+    }
+}
+
+fn normalize_path(p: &Path) -> String {
+    p.display()
+        .to_string()
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn parse_semver(ver: &str) -> Option<(u32, u32, u32)> {
+    let clean = ver.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let patch_raw = parts.next().unwrap_or("0");
+    let patch_digits: String = patch_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let patch = patch_digits.parse::<u32>().unwrap_or(0);
+    Some((major, minor, patch))
+}
+
 /// 生成带 `CREATE_NO_WINDOW` 标志的静默系统命令
 fn silent_cmd(program: &str) -> Command {
     let mut cmd = Command::new(program);
@@ -42,7 +159,7 @@ fn silent_cmd(program: &str) -> Command {
     cmd
 }
 
-/// 执行完整安装流程并实时回调 `(进度 0..=100, 状态文本)`
+/// 执行完整安装或升级流程并实时回调 `(进度 0..=100, 状态文本)`
 pub fn run_install(
     opts: &InstallOptions,
     on_progress: impl Fn(u32, &str),
@@ -51,7 +168,14 @@ pub fn run_install(
     on_progress(10, "正在停止旧版进程与索引服务...");
     stop_running_processes_and_service();
 
-    on_progress(35, "正在释放 quickup.exe 与索引服务文件...");
+    if opts.uninstall_existing_first
+        && let Some(prev) = &opts.existing_install
+    {
+        on_progress(24, "正在卸载并清理原位置旧版程序与注册表项...");
+        cleanup_previous_installation(&prev.install_dir, dir);
+    }
+
+    on_progress(40, "正在释放 quickup.exe 与索引服务文件...");
     fs::create_dir_all(dir).map_err(|e| format!("创建安装目录失败 ({})：{e}", dir.display()))?;
     let launcher_exe = dir.join("quickup.exe");
     let service_exe = dir.join("quickup_index_service.exe");
@@ -67,15 +191,16 @@ pub fn run_install(
     }
 
     if opts.install_service {
-        on_progress(62, "正在注册并启动 NTFS 实时索引系统服务...");
+        on_progress(64, "正在注册并启动 NTFS 实时索引系统服务...");
         register_and_start_service(&service_exe)?;
     } else {
-        on_progress(62, "已跳过系统服务注册（将采用进程内自研索引）");
+        on_progress(64, "已跳过系统服务注册（将采用进程内自研索引）");
     }
 
-    on_progress(82, "正在创建快捷方式并写入系统卸载项...");
+    on_progress(82, "正在更新快捷方式、卸载项与开机自启路径...");
     create_shortcuts(&launcher_exe, dir, opts.create_start_menu, opts.create_desktop);
     register_add_remove_programs(dir, &launcher_exe, &uninstall_exe);
+    sync_autostart_if_enabled(&launcher_exe);
 
     if opts.launch_after {
         on_progress(95, "正在以普通用户权限启动 QuickUp...");
@@ -115,11 +240,131 @@ pub fn run_uninstall(on_progress: impl Fn(u32, &str)) -> Result<(), String> {
 fn resolve_installed_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
-        && parent.join("quickup.exe").exists()
+        && (parent.join("quickup.exe").exists() || parent.join("launcher_app.exe").exists())
     {
         return parent.to_path_buf();
     }
+    if let Some(existing) = detect_existing_install() {
+        return existing.install_dir;
+    }
     default_install_dir()
+}
+
+/// 清理原位置旧版二进制、旧快捷方式与卸载注册表项（保留用户 `%APPDATA%` 配置数据）
+fn cleanup_previous_installation(prev_dir: &Path, new_dir: &Path) {
+    remove_shortcuts();
+    let _ = silent_cmd("reg.exe")
+        .args([
+            "delete",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\QuickUp",
+            "/f",
+        ])
+        .status();
+
+    for name in [
+        "quickup.exe",
+        "quickup_index_service.exe",
+        "launcher_app.exe",
+        "index_service.exe",
+        "uninstall.exe",
+    ] {
+        let p = prev_dir.join(name);
+        if p.exists() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    // 若用户更换了安装目录，尝试移除已清空的旧安装目录避免桌面/系统残留空壳
+    if normalize_path(prev_dir) != normalize_path(new_dir) {
+        let _ = fs::remove_dir(prev_dir);
+    }
+}
+
+/// 读取 HKLM 卸载注册表中的原安装目录与版本号
+fn read_uninstall_registry() -> Option<(PathBuf, String)> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW};
+    use windows::core::PCWSTR;
+
+    let subkey = to_wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\QuickUp");
+    let mut hkey = windows::Win32::System::Registry::HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let loc = read_reg_sz(hkey, "InstallLocation");
+    let ver = read_reg_sz(hkey, "DisplayVersion").unwrap_or_default();
+    unsafe { let _ = RegCloseKey(hkey); }
+    loc.filter(|s| !s.trim().is_empty()).map(|s| (PathBuf::from(s.trim()), ver))
+}
+
+fn read_reg_sz(hkey: windows::Win32::System::Registry::HKEY, name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{REG_VALUE_TYPE, RegQueryValueExW};
+    use windows::core::PCWSTR;
+
+    let val_w = to_wide(name);
+    let mut size: u32 = 0;
+    let mut kind = REG_VALUE_TYPE(0);
+    unsafe {
+        if RegQueryValueExW(hkey, PCWSTR(val_w.as_ptr()), None, Some(&mut kind), None, Some(&mut size)).is_err()
+            || size < 2
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        if RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+}
+
+/// 若当前用户已启用 QuickUp 开机自启，升级/换目录后自动把注册表路径刷新为新版 `quickup.exe`
+fn sync_autostart_if_enabled(launcher_exe: &Path) {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    let subkey = to_wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run");
+    let mut hkey = windows::Win32::System::Registry::HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ | KEY_WRITE,
+            &mut hkey,
+        )
+    };
+    if status.is_err() {
+        return;
+    }
+    if read_reg_sz(hkey, "QuickUp").is_some() {
+        let val_name = to_wide("QuickUp");
+        let cmd = to_wide(&format!("\"{}\"", launcher_exe.display()));
+        let bytes = unsafe { std::slice::from_raw_parts(cmd.as_ptr().cast::<u8>(), cmd.len() * 2) };
+        unsafe {
+            let _ = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), Some(0), REG_SZ, Some(bytes));
+        }
+    }
+    unsafe { let _ = RegCloseKey(hkey); }
 }
 
 fn stop_running_processes_and_service() {
@@ -283,4 +528,44 @@ pub fn to_wide(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_strategy_handles_fresh_inplace_major_and_relocation() {
+        let dir_a = PathBuf::from(r"C:\Program Files\nookloom\quickup");
+        let dir_b = PathBuf::from(r"D:\Apps\QuickUp");
+
+        assert_eq!(decide_upgrade_strategy(None, &dir_a), UpgradeStrategy::FreshInstall);
+
+        let same_major = ExistingInstall {
+            install_dir: dir_a.clone(),
+            version: "1.0.0".to_string(),
+            has_legacy_binary: false,
+        };
+        assert!(matches!(
+            decide_upgrade_strategy(Some(&same_major), &dir_a),
+            UpgradeStrategy::InPlaceUpgrade { .. }
+        ));
+
+        // 变更安装路径必须先卸载原目录
+        assert!(matches!(
+            decide_upgrade_strategy(Some(&same_major), &dir_b),
+            UpgradeStrategy::UninstallThenInstall { .. }
+        ));
+
+        // 跨大版本升级（0.1.0 -> 1.0.1）必须先卸载旧版
+        let old_major = ExistingInstall {
+            install_dir: dir_a.clone(),
+            version: "0.1.0".to_string(),
+            has_legacy_binary: false,
+        };
+        assert!(matches!(
+            decide_upgrade_strategy(Some(&old_major), &dir_a),
+            UpgradeStrategy::UninstallThenInstall { .. }
+        ));
+    }
 }
