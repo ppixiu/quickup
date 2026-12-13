@@ -88,16 +88,14 @@ pub fn apply_appearance(
     let (primary_hex, hover_hex) = appearance.accent_color.rgb_pair();
     let primary: Hsla = rgb(primary_hex).into();
     let primary_hover: Hsla = rgb(hover_hex).into();
-    {
-        let theme = Theme::global_mut(cx);
+    // 通过 Theme::update 统一更新 colors、自动派生 tokens、同步 Base 投影并刷新所有窗口
+    Theme::update(cx, |theme| {
         theme.colors.primary = primary;
         theme.colors.primary_hover = primary_hover;
         theme.colors.primary_active = primary_hover;
         theme.colors.ring = primary;
         theme.colors.primary_foreground = rgb(0xFFFFFF).into();
-    }
-    Theme::sync_base(cx);
-    cx.refresh_windows();
+    });
 
     if let Some((rgba, w, h)) = build_tray_icon_rgba(appearance) {
         sys_handle.update_tray_icon(rgba, w, h);

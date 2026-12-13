@@ -1,6 +1,6 @@
 //! QuickUp 偏好设置窗口（`SettingsWindow`）
 //!
-//! 左侧四分页侧边栏 + 右侧可视化配置控件，支持防误触底层快捷键录制、系统全局冲突探测、
+//! 左侧五分页侧边栏 + 右侧可视化配置控件，支持防误触底层快捷键录制、系统全局冲突探测、
 //! 本机逻辑盘符自动检测与勾选、C 盘常规目录开关、五模式排除规则及解耦右键菜单开关。
 
 use crate::quick_bar::extract_native_hwnd;
@@ -12,8 +12,12 @@ use crate::theme_mgr::{app_brand_image, apply_appearance};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::*;
 use launcher_core::config::AppearanceConfig;
 use launcher_core::engine::{FileBackendStatus, LauncherEngine};
@@ -24,6 +28,16 @@ use platform_win::{
 };
 use std::sync::Arc;
 use std::time::Duration;
+
+gpui_kit::actions!(settings_window, [SaveSettings, CloseSettings]);
+
+/// 注册偏好设置窗口快捷键（Ctrl+S 保存、Escape 取消录制或关闭）
+pub fn bind_settings_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-s", SaveSettings, Some("Settings")),
+        KeyBinding::new("escape", CloseSettings, Some("Settings")),
+    ]);
+}
 
 /// 设置窗口左侧侧边栏导航分页
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +63,7 @@ impl SettingsTab {
             Self::General => "常规与快捷键",
             Self::Appearance => "外观与主题",
             Self::IndexScope => "索引盘符与服务",
-            Self::ExcludeRules => "多模式排除规则",
+            Self::ExcludeRules => "排除规则",
             Self::Storage => "存储与运行信息",
         }
     }
@@ -67,10 +81,10 @@ impl SettingsTab {
     pub(crate) fn icon(self) -> IconName {
         match self {
             Self::General => IconName::Settings,
-            Self::Appearance => IconName::AppWindow,
-            Self::IndexScope => IconName::Search,
-            Self::ExcludeRules => IconName::FileCode,
-            Self::Storage => IconName::Folder,
+            Self::Appearance => IconName::Palette,
+            Self::IndexScope => IconName::HardDrive,
+            Self::ExcludeRules => IconName::SlidersHorizontal,
+            Self::Storage => IconName::FolderOpen,
         }
     }
 }
@@ -78,6 +92,7 @@ impl SettingsTab {
 pub struct SettingsView {
     pub(crate) engine: Arc<LauncherEngine>,
     sys_handle: SystemThreadHandle,
+    focus_handle: FocusHandle,
     active_tab: SettingsTab,
     // 常规、开机自启、外观、快捷键与右键菜单配置
     pub(crate) quick_limit: usize,
@@ -149,20 +164,36 @@ impl SettingsView {
         });
 
         let sys_for_close = sys_handle.clone();
-        window.on_window_should_close(cx, move |window, _| {
+        let eng_for_close = engine.clone();
+        let view_weak_for_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
             sys_for_close.end_hotkey_recording();
+            // 若用户仅预览外观但未保存即关闭窗口，自动回滚到磁盘已持久化外观，保证运行态与配置一致
+            let saved = eng_for_close.config_snapshot().appearance;
+            let _ = view_weak_for_close.update(cx, |view, cx| {
+                if view.appearance != saved {
+                    view.appearance = saved.clone();
+                    apply_appearance(&saved, &sys_for_close, cx);
+                    cx.notify();
+                }
+            });
             if let Some(h) = extract_native_hwnd(window) {
                 let _ = platform_win::hide_window(h);
             }
             false
         });
 
-        let backend_status = engine.backend_status();
-        let detected_drives = detect_logical_drives();
+        let focus_handle = cx.focus_handle();
+        let backend_status = FileBackendStatus {
+            active_name: "正在检查状态…",
+            service_builtin: None,
+            local_builtin: None,
+        };
         let actual_autostart = cfg.general.auto_start || platform_win::is_auto_start_enabled();
-        Self {
+        let mut view = Self {
             engine,
             sys_handle,
+            focus_handle,
             active_tab: SettingsTab::General,
             quick_limit: cfg.search.quick_limit.clamp(1, 50),
             auto_start: actual_autostart,
@@ -176,7 +207,7 @@ impl SettingsView {
             hotkey_conflict: HotkeyConflict::None,
             hotkey_verified_clean: false,
             _record_task: None,
-            detected_drives,
+            detected_drives: Vec::new(),
             index_scope: cfg.search.index_scope,
             backend_status,
             excludes: cfg.search.excludes,
@@ -186,7 +217,10 @@ impl SettingsView {
             status_msg: None,
             status_is_error: false,
             _subscriptions: vec![dir_sub, ext_sub, glob_sub, active_sub],
-        }
+        };
+        view.refresh_index_stats(cx);
+        view.load_drives_async(false, cx);
+        view
     }
 
     pub(crate) fn start_recording(&mut self, cx: &mut Context<Self>) {
@@ -303,10 +337,26 @@ impl SettingsView {
     }
 
     pub(crate) fn redetect_drives(&mut self, cx: &mut Context<Self>) {
-        self.detected_drives = detect_logical_drives();
-        self.status_is_error = false;
-        self.status_msg = Some(format!("已检测到 {} 个本地逻辑磁盘", self.detected_drives.len()).into());
-        cx.notify();
+        self.load_drives_async(true, cx);
+    }
+
+    fn load_drives_async(&mut self, show_toast: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let drives = cx
+                .background_executor()
+                .spawn(async { detect_logical_drives() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let count = drives.len();
+                view.detected_drives = drives;
+                if show_toast {
+                    view.status_is_error = false;
+                    view.status_msg = Some(format!("已检测到 {count} 个本地逻辑磁盘").into());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn browse_add_custom_dir(&mut self, cx: &mut Context<Self>) {
@@ -432,7 +482,7 @@ impl SettingsView {
             return;
         }
         apply_appearance(&self.appearance, &self.sys_handle, cx);
-        self.backend_status = self.engine.backend_status();
+        self.refresh_index_stats(cx);
         if let Err(err) = self.sys_handle.update_quick_bar_hotkey(&self.recorded_hotkey) {
             self.status_is_error = true;
             self.status_msg = Some(format!("配置已保存，但热更新快捷键失败: {err}").into());
@@ -502,84 +552,78 @@ impl SettingsView {
 }
 
 impl SettingsView {
-    /// 渲染左侧四分页导航侧边栏
+    /// 渲染左侧五分页导航侧边栏（基于标准 `Sidebar` + `SidebarMenu`）
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode_badge = if self.engine.paths().is_portable { "便携模式" } else { "标准模式" };
+        let mode_badge = if self.engine.paths().is_portable {
+            "便携模式"
+        } else {
+            "标准模式"
+        };
         let active_tab = self.active_tab;
 
-        v_flex()
-            .w(px(200.))
-            .h_full()
+        let menu = SidebarMenu::new().children(SettingsTab::ALL.into_iter().map(|tab| {
+            let active = tab == active_tab;
+            SidebarMenuItem::new(tab.label())
+                .id(SharedString::from(format!("settings-tab-{tab:?}")))
+                .icon(Icon::new(tab.icon()).small())
+                .active(active)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.active_tab != tab {
+                        this.cancel_recording(cx);
+                        this.active_tab = tab;
+                        if tab == SettingsTab::IndexScope {
+                            this.refresh_index_stats(cx);
+                        }
+                        cx.notify();
+                    }
+                }))
+        }));
+
+        Sidebar::new("settings-sidebar")
+            .w(rems(13.))
             .flex_shrink_0()
-            .p_3()
-            .gap_1()
-            .bg(cx.theme().secondary.opacity(0.28))
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .justify_between()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .px_2()
-                            .pb_3()
-                            .mb_1()
-                            .gap_2()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(if let Some(brand) = app_brand_image() {
-                                img(brand)
-                                    .size(px(28.))
-                                    .rounded_md()
-                                    .object_fit(ObjectFit::Contain)
-                                    .into_any_element()
-                            } else {
-                                h_flex()
-                                    .size(px(26.))
-                                    .rounded_md()
-                                    .bg(cx.theme().primary.opacity(0.15))
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Icon::new(IconName::Settings).size(px(15.)).text_color(cx.theme().primary))
-                                    .into_any_element()
-                            })
-                            .child(
-                                v_flex()
-                                    .child(div().text_sm().font_semibold().child("QuickUp"))
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("偏好设置")),
-                            ),
-                    )
-                    .children(SettingsTab::ALL.into_iter().map(|tab| {
-                        let active = tab == active_tab;
-                        h_flex()
-                            .id(("settings-tab", tab as usize))
-                            .px_2p5()
-                            .py_2()
-                            .gap_2p5()
+            .header(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .child(if let Some(brand) = app_brand_image() {
+                        img(brand)
+                            .size_7()
                             .rounded_md()
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .size_7()
+                            .rounded_md()
+                            .bg(cx.theme().primary.opacity(0.15))
                             .items_center()
-                            .cursor_pointer()
-                            .bg(if active { cx.theme().accent } else { cx.theme().transparent })
-                            .hover(|s| if active { s } else { s.bg(cx.theme().secondary.opacity(0.65)) })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.active_tab != tab {
-                                    this.cancel_recording(cx);
-                                    this.active_tab = tab;
-                                    if tab == SettingsTab::IndexScope {
-                                        this.refresh_index_stats(cx);
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                            .child(div().w(px(3.)).h(px(16.)).rounded_full().bg(if active { cx.theme().primary } else { cx.theme().transparent }))
-                            .child(Icon::new(tab.icon()).size(px(15.)).text_color(if active { cx.theme().primary } else { cx.theme().muted_foreground }))
-                            .child(div().text_sm().font_medium().text_color(if active { cx.theme().foreground } else { cx.theme().muted_foreground }).child(tab.label()))
-                    })),
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Settings)
+                                    .small()
+                                    .text_color(cx.theme().primary),
+                            )
+                            .into_any_element()
+                    })
+                    .child(
+                        v_flex()
+                            .child(div().text_sm().font_semibold().child("QuickUp"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("偏好设置"),
+                            ),
+                    ),
             )
-            .child(
+            .child(menu)
+            .footer(
                 div()
+                    .w_full()
                     .px_2p5()
                     .py_1p5()
                     .rounded_md()
@@ -590,6 +634,14 @@ impl SettingsView {
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("运行模式：{mode_badge}")),
             )
+    }
+
+    fn revert_unsaved_appearance(&mut self, cx: &mut Context<Self>) {
+        let saved = self.engine.config_snapshot().appearance;
+        if self.appearance != saved {
+            self.appearance = saved.clone();
+            apply_appearance(&saved, &self.sys_handle, cx);
+        }
     }
 }
 
@@ -603,16 +655,32 @@ impl Render for SettingsView {
             SettingsTab::ExcludeRules => render_rules_page(self, cx),
             SettingsTab::Storage => render_storage_page(self, cx),
         };
-        let status_color: Hsla = if self.status_is_error {
-            rgb(0xef4444).into()
+        let status_color = if self.status_is_error {
+            cx.theme().danger
         } else {
             cx.theme().primary
         };
 
         h_flex()
             .id("settings-root")
+            .items_stretch()
+            .key_context("Settings")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &SaveSettings, _, cx| {
+                this.save_settings(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseSettings, window, cx| {
+                if this.recording {
+                    this.cancel_recording(cx);
+                } else {
+                    this.revert_unsaved_appearance(cx);
+                    if let Some(h) = extract_native_hwnd(window) {
+                        let _ = platform_win::hide_window(h);
+                    }
+                    cx.notify();
+                }
+            }))
             .size_full()
-            .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_sidebar(cx))
@@ -622,7 +690,6 @@ impl Render for SettingsView {
                     .min_w_0()
                     .min_h_0()
                     .h_full()
-                    .overflow_hidden()
                     .child(
                         v_flex()
                             .flex_shrink_0()
@@ -632,16 +699,20 @@ impl Render for SettingsView {
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(div().text_base().font_semibold().child(tab.label()))
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tab.subtitle())),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tab.subtitle()),
+                            ),
                     )
                     .child(
-                        // 外层锁定弹性高度与宽度裁剪，内层挂纵向滚动条与 padding，彻底杜绝内容溢出与底部被挤出
+                        // 外层仅约束弹性空间（不加 overflow_hidden 避免裁剪焦点环），由滚动宿主贴边负责纵向滚动
                         div()
                             .flex_1()
                             .min_h_0()
                             .min_w_0()
                             .w_full()
-                            .overflow_hidden()
                             .child(
                                 div()
                                     .id("settings-page-scroll")
@@ -677,14 +748,29 @@ impl Render for SettingsView {
                                     .child(
                                         Button::new("open-config-dir")
                                             .small()
+                                            .outline()
                                             .label("打开配置目录")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 let dir = this.engine.paths().config_dir.clone();
-                                                cx.background_executor()
-                                                    .spawn(async move {
-                                                        let _ = platform_win::open_with_default_app(&dir);
-                                                    })
-                                                    .detach();
+                                                let win_handle = window.window_handle();
+                                                cx.spawn(async move |_, cx| {
+                                                    let res = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            platform_win::open_with_default_app(&dir)
+                                                        })
+                                                        .await;
+                                                    if let Err(err) = res {
+                                                        let msg = format!("无法打开配置目录：{err}");
+                                                        let _ = win_handle.update(cx, |_, window, cx| {
+                                                            window.push_notification(
+                                                                Notification::error(msg),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
                                             })),
                                     )
                                     .child(
@@ -692,7 +778,9 @@ impl Render for SettingsView {
                                             .small()
                                             .primary()
                                             .label("保存设置")
-                                            .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_settings(cx)
+                                            })),
                                     ),
                             ),
                     ),

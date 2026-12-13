@@ -2,3 +2,4 @@
 /dist
 installer/setup_bin/target
 docs/
+.agents/

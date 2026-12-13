@@ -137,9 +137,38 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 将 Unix 秒数转为 `YYYY-MM-DD HH:MM`（北京时间 UTC+8，零额外日期依赖）
+/// 查询系统当前本地时区相对 UTC 的偏移秒数（兼容全球时区与夏令时，失败时回退 0）
+fn local_utc_offset_secs(unix_secs: u64) -> i64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        unsafe extern "system" {
+            fn FileTimeToLocalFileTime(lp_ft: *const FileTime, lp_local: *mut FileTime) -> i32;
+        }
+        // Windows FILETIME 纪元为 1601-01-01，与 Unix 纪元相差 11_644_473_600 秒
+        let ticks = (unix_secs.saturating_add(11_644_473_600)).saturating_mul(10_000_000);
+        let utc_ft = FileTime {
+            low: (ticks & 0xFFFF_FFFF) as u32,
+            high: (ticks >> 32) as u32,
+        };
+        let mut local_ft = FileTime { low: 0, high: 0 };
+        let ok = unsafe { FileTimeToLocalFileTime(&utc_ft, &mut local_ft) };
+        if ok != 0 {
+            let local_ticks = ((local_ft.high as u64) << 32) | (local_ft.low as u64);
+            return (local_ticks as i128 - ticks as i128) as i64 / 10_000_000;
+        }
+    }
+    0
+}
+
+/// 将 Unix 秒数转为本机时区的 `YYYY-MM-DD HH:MM`（零额外日期依赖）
 fn format_utc_approx(unix_secs: u64) -> String {
-    let local = unix_secs + 8 * 3600;
+    let offset = local_utc_offset_secs(unix_secs);
+    let local = (unix_secs as i64 + offset).max(0) as u64;
     let days = (local / 86_400) as i64;
     let rem = local % 86_400;
     let hour = rem / 3600;
@@ -159,7 +188,9 @@ fn format_utc_approx(unix_secs: u64) -> String {
 }
 
 use crate::icons::render_item_icon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::description_list::DescriptionList;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use launcher_core::ItemKind;
@@ -169,40 +200,36 @@ use launcher_core::actions::ContextAction;
 pub fn render_preview_panel(
     preview: Option<&FilePreviewData>,
     native_icon: Option<Arc<RenderImage>>,
-    on_action: impl Fn(&'static str, &mut App) + Clone + 'static,
+    on_action: impl Fn(&'static str, &mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> AnyElement {
     let Some(data) = preview else {
         return v_flex()
-            .w(px(284.))
-            .h_full()
-            .flex_shrink_0()
+            .size_full()
             .p_4()
             .items_center()
             .justify_center()
             .bg(cx.theme().secondary.opacity(0.18))
-            .border_l_1()
-            .border_color(cx.theme().border)
             .text_xs()
             .text_color(cx.theme().muted_foreground)
             .child("单击任意结果查看文件信息与预览")
             .into_any_element();
     };
 
-    let kind = if data.is_dir { ItemKind::Directory } else { ItemKind::File };
+    let kind = if data.is_dir {
+        ItemKind::Directory
+    } else {
+        ItemKind::File
+    };
     let open_cb = on_action.clone();
     let reveal_cb = on_action.clone();
     let copy_cb = on_action;
 
     v_flex()
-        .w(px(284.))
-        .h_full()
-        .flex_shrink_0()
+        .size_full()
         .p_3p5()
         .gap_3()
         .bg(cx.theme().secondary.opacity(0.18))
-        .border_l_1()
-        .border_color(cx.theme().border)
         // 顶部图标 + 名称 + 类型
         .child(
             h_flex()
@@ -213,22 +240,51 @@ pub fn render_preview_panel(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().font_semibold().truncate().child(data.name.clone()))
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(data.kind_label.clone())),
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .truncate()
+                                .child(data.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(data.kind_label.clone()),
+                        ),
                 ),
         )
-        // 快捷操作按钮组
+        // 快捷操作按钮组（避免与主窗口决策区竞争 primary，使用标准/outline 层级）
         .child(
             h_flex()
                 .gap_1p5()
-                .child(Button::new("pv-open").small().primary().label("打开").on_click(move |_, _, cx| open_cb("core.open", cx)))
-                .child(Button::new("pv-reveal").small().label("定位").on_click(move |_, _, cx| reveal_cb("core.reveal", cx)))
-                .child(Button::new("pv-copy").small().label("复制路径").on_click(move |_, _, cx| copy_cb("core.copy_path", cx))),
+                .flex_wrap()
+                .child(
+                    Button::new("pv-open")
+                        .small()
+                        .label("打开")
+                        .on_click(move |_, window, cx| open_cb("core.open", window, cx)),
+                )
+                .child(
+                    Button::new("pv-reveal")
+                        .small()
+                        .outline()
+                        .label("定位")
+                        .on_click(move |_, window, cx| reveal_cb("core.reveal", window, cx)),
+                )
+                .child(
+                    Button::new("pv-copy")
+                        .small()
+                        .outline()
+                        .label("复制路径")
+                        .on_click(move |_, window, cx| copy_cb("core.copy_path", window, cx)),
+                ),
         )
         // 中部缩略图或文本代码预览区
         .child(match &data.content {
             PreviewContent::Image(render_img) => h_flex()
-                .h(px(176.))
+                .h(rems(11.))
                 .w_full()
                 .p_2()
                 .rounded_md()
@@ -237,12 +293,17 @@ pub fn render_preview_panel(
                 .border_color(cx.theme().border)
                 .items_center()
                 .justify_center()
-                .child(img(render_img.clone()).max_w_full().max_h(px(160.)).object_fit(ObjectFit::Contain))
+                .child(
+                    img(render_img.clone())
+                        .max_w_full()
+                        .max_h(rems(10.))
+                        .object_fit(ObjectFit::Contain),
+                )
                 .into_any_element(),
             PreviewContent::Text(snippet) => div()
                 .id("preview-text-scroll")
                 .flex_1()
-                .min_h(px(120.))
+                .min_h(rems(7.5))
                 .p_2p5()
                 .rounded_md()
                 .bg(cx.theme().background)
@@ -262,99 +323,90 @@ pub fn render_preview_panel(
                 .border_color(cx.theme().border)
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(if data.is_dir { "文件夹支持直接打开或定位到资源管理器" } else { "该文件类型暂不支持内联预览" })
+                .child(if data.is_dir {
+                    "文件夹支持直接打开或定位到资源管理器"
+                } else {
+                    "该文件类型暂不支持内联预览"
+                })
                 .into_any_element(),
         })
-        // 底部元信息网格
+        // 底部元信息：采用 gpui-kit 标准 DescriptionList 保持对齐与主题一致
         .child(
-            v_flex()
-                .gap_1p5()
-                .p_2p5()
-                .rounded_md()
-                .bg(cx.theme().background)
-                .border_1()
-                .border_color(cx.theme().border)
-                .text_xs()
-                .child(h_flex().justify_between().child(div().text_color(cx.theme().muted_foreground).child("大小")).child(data.size_text.clone()))
-                .child(h_flex().justify_between().child(div().text_color(cx.theme().muted_foreground).child("修改时间")).child(data.modified_text.clone()))
-                .child(v_flex().gap_0p5().pt_1().border_t_1().border_color(cx.theme().border).child(div().text_color(cx.theme().muted_foreground).child("完整路径")).child(div().text_color(cx.theme().foreground).child(data.path.display().to_string()))),
+            DescriptionList::vertical()
+                .small()
+                .bordered(true)
+                .item("大小", data.size_text.clone(), 1)
+                .item("修改时间", data.modified_text.clone(), 1)
+                .item("完整路径", data.path.display().to_string(), 1),
         )
         .into_any_element()
 }
 
-/// 渲染通用浮层右键菜单（供快搜框与大结果窗复用，按分组自动绘制分割线）
-pub fn render_context_menu_overlay<V: 'static>(
-    actions: &[ContextAction],
-    pos: Point<Pixels>,
-    max_x: f32,
-    max_y: f32,
-    on_dismiss: impl Fn(&mut V, &mut Context<V>) + Clone + 'static,
-    on_pick: impl Fn(&mut V, String, &mut Context<V>) + Clone + 'static,
-    cx: &mut Context<V>,
-) -> AnyElement {
-    let left = pos.x.min(px(max_x)).max(px(8.));
-    let top = pos.y.min(px(max_y)).max(px(8.));
-
-    let mut menu = v_flex()
-        .id("ctx-menu-card")
-        .occlude()
-        .absolute()
-        .left(left)
-        .top(top)
-        .w(px(196.))
-        .p_1()
-        .rounded_md()
-        .bg(cx.theme().background)
-        .border_1()
-        .border_color(cx.theme().border)
-        .shadow_lg()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
+/// 使用 gpui-kit 标准 `PopupMenu` 填充解耦式右键上下文菜单（自动分组分割线、键盘导航与无障碍角色）
+pub fn build_context_popup_menu(
+    mut menu: PopupMenu,
+    actions: Vec<ContextAction>,
+    on_pick: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+) -> PopupMenu {
     let mut prev_group: Option<u8> = None;
-    for (i, act) in actions.iter().enumerate() {
+    for act in actions {
         if let Some(pg) = prev_group
             && pg != act.group
         {
-            menu = menu.child(div().my_1().h(px(1.)).bg(cx.theme().border));
+            menu = menu.separator();
         }
         prev_group = Some(act.group);
         let id = act.id.clone();
         let cb = on_pick.clone();
-        menu = menu.child(
-            h_flex()
-                .id(("ctx-menu-item", i))
-                .px_2p5()
-                .py_1p5()
-                .rounded_sm()
-                .justify_between()
-                .items_center()
-                .cursor_pointer()
-                .text_xs()
-                .text_color(cx.theme().foreground)
-                .hover(|s| s.bg(cx.theme().accent))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    cb(this, id.clone(), cx);
-                }))
-                .child(act.label.clone())
-                .children(act.shortcut.map(|s| div().text_color(cx.theme().muted_foreground).child(s))),
+        let label = match act.shortcut {
+            Some(sc) => format!("{} ({sc})", act.label),
+            None => act.label.clone(),
+        };
+        menu = menu.item(
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                cb(id.clone(), window, cx);
+            }),
         );
     }
+    menu
+}
 
-    let dismiss_right = on_dismiss.clone();
-    // 遮挡层调用 occlude() 阻断命中穿透，杜绝鼠标在菜单上滑动时触发背后列表行 hover 高亮
-    div()
-        .id("ctx-menu-backdrop")
-        .occlude()
-        .absolute()
-        .inset_0()
-        .on_mouse_move(|_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-            on_dismiss(this, cx);
-        }))
-        .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
-            dismiss_right(this, cx);
-        }))
-        .child(menu)
-        .into_any_element()
+/// 在视图根层以窗口内 `deferred + anchored` 渲染标准 `PopupMenu`（自动贴边防溢出，避免跨窗原生 Popup 滞留与行点击冒泡冲突）
+pub fn render_popup_menu_layer(
+    menu: &Entity<PopupMenu>,
+    position: Point<Pixels>,
+    on_backdrop_dismiss: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let dismiss_right = on_backdrop_dismiss.clone();
+    // 遮罩层与 anchored 菜单作为兄弟节点：菜单带 occlude() 吃掉内部命中，点击外部命中遮罩立即关闭
+    deferred(
+        div()
+            .id("context-menu-layer-root")
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("context-menu-backdrop")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_backdrop_dismiss(window, cx);
+                    })
+                    .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                        cx.stop_propagation();
+                        dismiss_right(window, cx);
+                    }),
+            )
+            .child(
+                anchored()
+                    .position(position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu.clone()),
+            ),
+    )
+    .with_priority(gpui_kit::base::POPUP_PRIORITY)
+    .into_any_element()
 }

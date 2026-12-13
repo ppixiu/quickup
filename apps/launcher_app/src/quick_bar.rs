@@ -4,17 +4,24 @@
 
 use crate::icon_cache::{NativeIconCache, global_icon_cache};
 use crate::icons::{render_item_icon, render_keycap};
-use crate::preview_panel::render_context_menu_overlay;
+use crate::preview_panel::{build_context_popup_menu, render_popup_menu_layer};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use launcher_core::actions::{ActionContext, ContextAction};
+use launcher_core::actions::ActionContext;
 use launcher_core::engine::{ExecutionEffect, LauncherEngine};
 use launcher_core::{ItemKind, SearchAction, SearchItem};
 use platform_win::NativeHwnd;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -54,8 +61,8 @@ pub struct QuickBarView {
     _search_task: Option<Task<()>>,
     /// 窗口重新唤起且保留上次搜索词时置位：首按 Backspace/Delete 直接整串清空，输入其他键则解除并正常输入
     armed_clear_on_delete: bool,
-    /// 右键浮层上下文菜单状态 `(目标上下文, 弹出坐标, 过滤后动作列表)`
-    context_menu: Option<(ActionContext, Point<Pixels>, Vec<ContextAction>)>,
+    /// 当前打开的标准 `PopupMenu` 右键菜单 `(实体, 锚点坐标, 销毁订阅)`
+    context_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
     /// 最近一次启动记录 `(目标 ID, 时间戳)`，350ms 内防键盘/事件重入导致重复打开
     last_launch: Option<(String, Instant)>,
     hwnd: Option<NativeHwnd>,
@@ -75,7 +82,7 @@ impl QuickBarView {
         let hwnd = extract_native_hwnd(window);
 
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索应用或输入命令（支持拼音首字母）...")
+            InputState::new(window, cx).placeholder("搜索应用或输入命令（支持拼音首字母）…")
         });
         let initial_items = engine.search_local_only("", None).unwrap_or_default();
 
@@ -112,7 +119,7 @@ impl QuickBarView {
             false
         });
 
-        Self {
+        let view = Self {
             engine,
             icon_cache: global_icon_cache(),
             input,
@@ -128,7 +135,21 @@ impl QuickBarView {
             open_settings_cb,
             open_full_cb,
             _subscriptions: vec![input_sub, activation_sub],
-        }
+        };
+        view.prefetch_item_icons(cx);
+        view
+    }
+
+    fn prefetch_item_icons(&self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter_map(|item| match &item.primary_action {
+                SearchAction::OpenPath(p) | SearchAction::RevealInExplorer(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        self.icon_cache.prefetch_paths(paths, cx);
     }
 
     pub fn hwnd(&self) -> Option<NativeHwnd> {
@@ -157,6 +178,7 @@ impl QuickBarView {
             self.items = self.engine.search_local_only("", None).unwrap_or_default();
             self.selected_index = 0;
             self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+            self.prefetch_item_icons(cx);
             cx.notify();
             return;
         }
@@ -180,6 +202,7 @@ impl QuickBarView {
                 view.items = merged;
                 view.selected_index = 0;
                 view.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+                view.prefetch_item_icons(cx);
                 cx.notify();
             });
         }));
@@ -194,8 +217,28 @@ impl QuickBarView {
         cx.notify();
     }
 
-    /// 在指定结果项弹出解耦式右键快捷菜单
-    fn open_context_menu(&mut self, idx: usize, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn has_open_context_menu(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
+    fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            self.input.update(cx, |input, cx| {
+                input.focus_handle(cx).focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    /// 在指定结果项弹出标准 `PopupMenu`（渲染于视图根层，点击任意项或外部保证立即消失）
+    pub(crate) fn open_context_menu(
+        &mut self,
+        idx: usize,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(item) = self.items.get(idx) else {
             return;
         };
@@ -203,7 +246,6 @@ impl QuickBarView {
             SearchAction::OpenPath(p) | SearchAction::RevealInExplorer(p) => p.clone(),
             _ => return,
         };
-        self.selected_index = idx;
         let ctx = ActionContext::from_path(
             item.title.clone(),
             item.kind,
@@ -211,17 +253,31 @@ impl QuickBarView {
             item.kind == ItemKind::Directory,
         );
         let actions = self.engine.context_actions_for(&ctx);
-        if !actions.is_empty() {
-            self.context_menu = Some((ctx, pos, actions));
-            cx.notify();
+        if actions.is_empty() {
+            return;
         }
+        self.selected_index = idx;
+        let view_weak = cx.weak_entity();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let actions = actions.clone();
+            let ctx = ctx.clone();
+            let view_weak = view_weak.clone();
+            build_context_popup_menu(menu, actions, move |action_id, _, cx| {
+                let _ = view_weak.update(cx, |view, cx| {
+                    view.execute_context_action(action_id, ctx.clone(), cx);
+                });
+            })
+        });
+        let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.dismiss_context_menu(window, cx);
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.context_menu = Some((menu, pos, sub));
+        cx.notify();
     }
 
-    /// 执行右键菜单选中的解耦动作（后台线程执行防止 Win32 Shell 重入）
-    fn run_context_action(&mut self, action_id: String, cx: &mut Context<Self>) {
-        let Some((ctx, _, _)) = self.context_menu.take() else {
-            return;
-        };
+    fn execute_context_action(&mut self, action_id: String, ctx: ActionContext, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.hide_bar(cx);
         let engine = self.engine.clone();
         cx.background_executor()
@@ -280,6 +336,10 @@ impl QuickBarView {
             Ok(ExecutionEffect::None) => {}
             Err(err) => {
                 tracing::error!(error = %err, target = %item.title, "执行快搜条目动作失败");
+                _window.push_notification(
+                    Notification::error(format!("无法执行“{}”：{err}", item.title)),
+                    cx,
+                );
             }
         }
     }
@@ -288,6 +348,8 @@ impl QuickBarView {
 impl Render for QuickBarView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let total = self.items.len();
+        // 单次读取配置快照，避免在 uniform_list 每行渲染中重复加锁和深拷贝 AppConfig
+        let compact_rows = self.engine.config_snapshot().appearance.compact_rows;
 
         v_flex()
             .id("quick-bar-root")
@@ -344,10 +406,9 @@ impl Render for QuickBarView {
                 }
                 this.confirm_selected(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &DismissQuickBar, _, cx| {
+            .on_action(cx.listener(|this, _: &DismissQuickBar, window, cx| {
                 if this.context_menu.is_some() {
-                    this.context_menu = None;
-                    cx.notify();
+                    this.dismiss_context_menu(window, cx);
                 } else {
                     this.hide_bar(cx);
                 }
@@ -358,39 +419,39 @@ impl Render for QuickBarView {
             .border_1()
             .border_color(cx.theme().border)
             .rounded_lg()
-            .overflow_hidden()
-            // 顶部搜索输入区域（带品牌搜索前置图标）
+            // 顶部搜索输入区域（使用 Input::prefix 内置前置图标，统一框体与焦点边界）
             .child(
-                h_flex()
+                div()
                     .px_3p5()
                     .py_2p5()
-                    .gap_2p5()
-                    .items_center()
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        Icon::new(IconName::Search)
-                            .size(px(18.))
-                            .text_color(cx.theme().primary),
-                    )
-                    .child(div().flex_1().child(Input::new(&self.input).large().cleanable(true))),
+                        Input::new(&self.input)
+                            .large()
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).small().text_color(cx.theme().primary)),
+                    ),
             )
-            // 中部可滚动虚拟结果列表（支持滚轮 + 键盘选中自动跟随 + 滚动条）
+            // 中部可滚动虚拟结果列表（滚动宿主紧贴面板边缘，内容内边距置于列表行内）
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .px_2()
-                    .py_1p5()
                     .child(if total == 0 {
                         v_flex()
                             .size_full()
+                            .p_4()
                             .items_center()
                             .justify_center()
                             .gap_2()
                             .text_color(cx.theme().muted_foreground)
-                            .child(Icon::new(IconName::Search).size(px(26.)).text_color(cx.theme().muted_foreground.opacity(0.45)))
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size_7()
+                                    .text_color(cx.theme().muted_foreground.opacity(0.45)),
+                            )
                             .child(div().text_sm().child("未找到匹配的应用、文件或命令"))
                             .child(div().text_xs().child("按 Ctrl+Enter 可打开全盘大窗口按分类筛选"))
                             .into_any_element()
@@ -398,9 +459,9 @@ impl Render for QuickBarView {
                         uniform_list(
                             "quick-results",
                             total,
-                            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                                 range
-                                    .map(|idx| render_result_row(this, idx, cx))
+                                    .map(|idx| render_result_row(this, idx, compact_rows, cx))
                                     .collect::<Vec<_>>()
                             }),
                         )
@@ -460,34 +521,26 @@ impl Render for QuickBarView {
                             ),
                     ),
             )
-            // 右键快捷操作浮层菜单
-            .children(self.context_menu.as_ref().map(|(_, pos, actions)| {
-                render_context_menu_overlay(
-                    actions,
-                    *pos,
-                    470.,
-                    250.,
-                    |this: &mut Self, cx| {
-                        this.context_menu = None;
-                        cx.notify();
-                    },
-                    |this: &mut Self, action_id, cx| this.run_context_action(action_id, cx),
-                    cx,
-                )
+            .children(self.context_menu.as_ref().map(|(menu, pos, _)| {
+                let view_weak = cx.weak_entity();
+                render_popup_menu_layer(menu, *pos, move |window, cx| {
+                    let _ = view_weak.update(cx, |view, cx| {
+                        view.dismiss_context_menu(window, cx);
+                    });
+                })
             }))
     }
 }
 
-/// 渲染单行等高搜索结果项（供 `uniform_list` 虚拟化复用，自动异步叠加可执行文件原生图标）
+/// 渲染单行等高搜索结果项（纯声明式无副作用，供 `uniform_list` 虚拟化复用）
 fn render_result_row(
     this: &QuickBarView,
     idx: usize,
+    compact: bool,
     cx: &mut Context<QuickBarView>,
 ) -> AnyElement {
     let item = &this.items[idx];
     let is_selected = idx == this.selected_index;
-    let menu_open = this.context_menu.is_some();
-    let compact = this.engine.config_snapshot().appearance.compact_rows;
     let badge = match item.kind {
         ItemKind::Application => "应用",
         ItemKind::BuiltinCommand => "命令",
@@ -496,94 +549,77 @@ fn render_result_row(
         ItemKind::Clipboard => "剪贴板",
     };
 
-    let native_icon = match &item.primary_action {
-        SearchAction::OpenPath(path) | SearchAction::RevealInExplorer(path) => {
-            this.icon_cache.get_or_request(path, cx)
-        }
+    let item_path = match &item.primary_action {
+        SearchAction::OpenPath(path) | SearchAction::RevealInExplorer(path) => Some(path.clone()),
         _ => None,
     };
+    let native_icon = item_path.as_deref().and_then(|p| this.icon_cache.get(p));
 
-    div()
-        .py_0p5()
+    // 使用领域稳定 ID，避免列表重排后身份漂移
+    let row_id = SharedString::from(format!("quick-item-{}", item.id));
+    let base_row = h_flex()
+        .id(row_id)
+        .px_2p5()
+        .when(compact, |d| d.py_1())
+        .when(!compact, |d| d.py_1p5())
+        .rounded_md()
+        .justify_between()
+        .items_center()
+        .bg(if is_selected {
+            cx.theme().list_active
+        } else {
+            cx.theme().transparent
+        })
+        .hover(|s| {
+            if is_selected {
+                s
+            } else {
+                s.bg(cx.theme().list_hover)
+            }
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.execute_index(idx, window, cx);
+        }))
+        .child(render_item_icon(item.kind, &item.title, native_icon, cx))
         .child(
-            h_flex()
-                .id(("quick-item", idx))
-                .pl_1p5()
-                .pr_3()
-                .py(if compact { px(3.) } else { px(6.) })
-                .rounded_md()
-                .justify_between()
-                .items_center()
-                .cursor_pointer()
-                .bg(if is_selected {
-                    cx.theme().accent
-                } else {
-                    cx.theme().transparent
-                })
-                .hover(|s| {
-                    if is_selected || menu_open {
-                        s
-                    } else {
-                        s.bg(cx.theme().secondary.opacity(0.5))
-                    }
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.execute_index(idx, window, cx);
-                }))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    this.open_context_menu(idx, ev.position, cx);
-                }))
-                // 选中项左侧品牌强调竖条
+            v_flex()
+                .flex_1()
+                .min_w_0()
                 .child(
                     div()
-                        .w(px(3.))
-                        .h(px(22.))
-                        .mr_2()
-                        .rounded_full()
-                        .bg(if is_selected {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().transparent
-                        }),
-                )
-                .child(render_item_icon(item.kind, &item.title, native_icon, cx))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .truncate()
-                                .child(item.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(item.subtitle.clone()),
-                        ),
+                        .text_sm()
+                        .when(is_selected, |d| d.font_semibold())
+                        .when(!is_selected, |d| d.font_medium())
+                        .text_color(cx.theme().foreground)
+                        .truncate()
+                        .child(item.title.clone()),
                 )
                 .child(
-                    h_flex()
-                        .ml_2()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(cx.theme().secondary)
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(badge),
-                        )
-                        .children(is_selected.then(|| render_keycap("↵", cx))),
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child(item.subtitle.clone()),
                 ),
         )
-        .into_any_element()
+        .child(
+            h_flex()
+                .ml_2()
+                .gap_1p5()
+                .items_center()
+                .child(Tag::secondary().small().child(badge))
+                .children(is_selected.then(|| render_keycap("↵", cx))),
+        );
+
+    let row_elem = base_row
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_context_menu(idx, ev.position, window, cx);
+            }),
+        )
+        .into_any_element();
+
+    div().px_2().py_0p5().child(row_elem).into_any_element()
 }

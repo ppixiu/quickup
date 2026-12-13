@@ -46,13 +46,63 @@ pub fn open_with_default_app(path: &Path) -> Result<()> {
     }
 }
 
+/// 规范化用于 Windows 资源管理器定位的路径字符串（移除 `\\?\` 扩展前缀并统一反斜杠）
+fn normalize_explorer_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| raw.into_owned());
+    stripped.replace('/', "\\")
+}
+
+/// 生成供 `explorer.exe` 直接解析的原始 `/select,"..."` 参数（必须配合 `CommandExt::raw_arg` 使用）
+fn format_explorer_select_raw_arg(path: &Path) -> String {
+    let clean = normalize_explorer_path(path).replace('"', "");
+    format!("/select,\"{clean}\"")
+}
+
 /// 在资源管理器中打开并高亮选中目标文件或目录
+///
+/// 优先使用 Windows 原生 `SHOpenFolderAndSelectItems` API（不受空格/逗号/引号转义影响，
+/// 且可直接复用已有资源管理器窗口）；失败时回退至 `explorer.exe` + `CommandExt::raw_arg`。
 pub fn reveal_in_explorer(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
-        let arg = format!("/select,\"{}\"", path.display());
+        use std::os::windows::process::CommandExt as _;
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+        let normalized = normalize_explorer_path(path);
+        let wide = to_wide_null(&normalized);
+
+        let shell_ok = unsafe {
+            let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let need_uninit = co_hr.is_ok();
+            let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+            let ok = if !pidl.is_null() {
+                // cidl=0 (apidl=None) 且 pidlfolder 指向目标项时，MSDN 约定自动打开父目录并高亮该目标项
+                let res = SHOpenFolderAndSelectItems(pidl, None, 0);
+                ILFree(Some(pidl));
+                res.is_ok()
+            } else {
+                false
+            };
+            if need_uninit {
+                CoUninitialize();
+            }
+            ok
+        };
+
+        if shell_ok {
+            return Ok(());
+        }
+
+        // 兜底：必须使用 raw_arg，避免 Rust Command::arg 将内部引号转义为 \" 导致 explorer 退回默认目录
+        let raw_arg = format_explorer_select_raw_arg(path);
         std::process::Command::new("explorer.exe")
-            .arg(arg)
+            .raw_arg(raw_arg)
             .spawn()
             .with_context(|| format!("启动资源管理器定位失败: {}", path.display()))?;
         Ok(())
@@ -222,5 +272,29 @@ pub fn trim_process_working_set() {
             usize::MAX,
             SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_explorer_select_raw_arg, normalize_explorer_path};
+    use std::path::Path;
+
+    #[test]
+    fn normalizes_extended_and_forward_slash_paths() {
+        assert_eq!(
+            normalize_explorer_path(Path::new(r"\\?\D:\My Folder/sub/a,b.txt")),
+            r"D:\My Folder\sub\a,b.txt"
+        );
+        assert_eq!(
+            normalize_explorer_path(Path::new(r"\\?\UNC\server\share\doc.pdf")),
+            r"\\server\share\doc.pdf"
+        );
+    }
+
+    #[test]
+    fn formats_raw_select_arg_without_backslash_quote_escaping() {
+        let raw = format_explorer_select_raw_arg(Path::new(r"C:\Program Files\App\demo.exe"));
+        assert_eq!(raw, r#"/select,"C:\Program Files\App\demo.exe""#);
     }
 }

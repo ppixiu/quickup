@@ -126,8 +126,57 @@ pub fn is_window_visible(handle: NativeHwnd) -> bool {
     }
 }
 
-/// 在指定屏幕坐标附近展示置顶弹窗（按真实物理像素尺寸 + 所在显示器工作区精准定位，杜绝 DPI 溢出）
-pub fn show_popup_at(handle: NativeHwnd, cursor_x: i32, cursor_y: i32, fallback_w: i32, fallback_h: i32) -> Result<()> {
+#[derive(Clone, Copy)]
+struct WorkArea {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// 计算托盘弹出菜单在目标显示器工作区内的原生贴边坐标 `(x, y)`
+///
+/// 遵循 Windows 托盘菜单定位习惯：
+/// - 水平优先右边缘或左边缘对齐光标（右下角任务栏点击时紧贴光标左上方展开）；
+/// - 垂直方向点击任务栏时菜单底边紧贴任务栏上缘，点击溢出托盘小窗时底边紧贴光标上方。
+fn calc_popup_origin(cursor: (i32, i32), popup_size: (i32, i32), work: WorkArea) -> (i32, i32) {
+    const MARGIN: i32 = 8;
+    let (cursor_x, cursor_y) = cursor;
+    let (width, height) = popup_size;
+
+    let max_x = (work.right - width - MARGIN).max(work.left + MARGIN);
+    let preferred_x = if cursor_x + width <= work.right - MARGIN {
+        cursor_x
+    } else {
+        cursor_x - width
+    };
+    let x = preferred_x.clamp(work.left + MARGIN, max_x);
+
+    let max_y = (work.bottom - height - MARGIN).max(work.top + MARGIN);
+    let preferred_y = if cursor_y >= (work.top + work.bottom) / 2 {
+        // 下半区（底部任务栏或托盘溢出区）：底边贴紧任务栏上缘或光标上方 6px
+        let anchor_bottom = if cursor_y >= work.bottom {
+            work.bottom - MARGIN
+        } else {
+            cursor_y - 6
+        };
+        anchor_bottom - height
+    } else {
+        // 上半区（顶部任务栏）：顶边贴紧任务栏下缘或光标下方 6px
+        cursor_y.max(work.top) + 6
+    };
+    let y = preferred_y.clamp(work.top + MARGIN, max_y);
+    (x, y)
+}
+
+/// 在指定屏幕坐标附近展示置顶弹窗（按真实物理像素尺寸 + 所在显示器工作区精准定位，并二次校准跨屏 DPI 缩放）
+pub fn show_popup_at(
+    handle: NativeHwnd,
+    cursor_x: i32,
+    cursor_y: i32,
+    fallback_w: i32,
+    fallback_h: i32,
+) -> Result<()> {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::{POINT, RECT};
@@ -135,20 +184,21 @@ pub fn show_popup_at(handle: NativeHwnd, cursor_x: i32, cursor_y: i32, fallback_
             GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowRect, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            GetWindowRect, SPI_GETWORKAREA, SWP_NOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
             SystemParametersInfoW,
         };
 
         let hwnd = as_hwnd(handle);
-        // 优先取窗口真实物理像素矩形，彻底避免高 DPI 下逻辑尺寸与物理尺寸错位导致裁切溢出
-        let mut win_rc = RECT::default();
-        let (width, height) = if GetWindowRect(hwnd, &mut win_rc).is_ok()
-            && win_rc.right > win_rc.left
-            && win_rc.bottom > win_rc.top
-        {
-            (win_rc.right - win_rc.left, win_rc.bottom - win_rc.top)
-        } else {
-            (fallback_w, fallback_h)
+        let read_size = || {
+            let mut win_rc = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rc).is_ok()
+                && win_rc.right > win_rc.left
+                && win_rc.bottom > win_rc.top
+            {
+                (win_rc.right - win_rc.left, win_rc.bottom - win_rc.top)
+            } else {
+                (fallback_w, fallback_h)
+            }
         };
 
         // 获取光标所在显示器的工作区（自动避开任务栏并原生支持多屏不同 DPI）
@@ -168,31 +218,73 @@ pub fn show_popup_at(handle: NativeHwnd, cursor_x: i32, cursor_y: i32, fallback_
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             );
         }
-
-        let margin = 10;
-        let max_x = (work.right - width - margin).max(work.left + margin);
-        let x = (cursor_x - width / 2).clamp(work.left + margin, max_x);
-        // 若点击位于屏幕下半区（底部任务栏），弹窗紧贴工作区下缘/光标上方展开
-        let preferred_y = if cursor_y > (work.top + work.bottom) / 2 {
-            (cursor_y - height - 10).min(work.bottom - height - margin)
-        } else {
-            (cursor_y + 10).max(work.top + margin)
+        let area = WorkArea {
+            left: work.left,
+            top: work.top,
+            right: work.right,
+            bottom: work.bottom,
         };
-        let max_y = (work.bottom - height - margin).max(work.top + margin);
-        let y = preferred_y.clamp(work.top + margin, max_y);
 
+        let size1 = read_size();
+        let (x1, y1) = calc_popup_origin((cursor_x, cursor_y), size1, area);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            x,
-            y,
+            x1,
+            y1,
             0,
             0,
-            SWP_NOSIZE,
+            SWP_NOSIZE | SWP_NOACTIVATE,
         );
+
+        // 若窗口跨不同 DPI 显示器移动导致 WM_DPICHANGED 更新了真实尺寸，立即按新尺寸复算贴边
+        let size2 = read_size();
+        if size2 != size1 {
+            let (x2, y2) = calc_popup_origin((cursor_x, cursor_y), size2, area);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x2,
+                y2,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
     #[cfg(not(windows))]
     let _ = (cursor_x, cursor_y, fallback_w, fallback_h);
     force_foreground(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WorkArea, calc_popup_origin};
+
+    #[test]
+    fn popup_aligns_above_bottom_taskbar_and_inside_right_edge() {
+        let area = WorkArea { left: 0, top: 0, right: 1920, bottom: 1040 };
+        // 1920x1080 屏幕，底部任务栏高 40px（work.bottom = 1040），点击右下角托盘 (1820, 1060)
+        let (x, y) = calc_popup_origin((1820, 1060), (276, 304), area);
+        assert_eq!(x, 1544);
+        assert_eq!(y, 728);
+    }
+
+    #[test]
+    fn popup_aligns_above_cursor_when_clicked_in_overflow_tray() {
+        let area = WorkArea { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let (x, y) = calc_popup_origin((1700, 960), (276, 304), area);
+        assert_eq!(x, 1424);
+        assert_eq!(y, 650);
+    }
+
+    #[test]
+    fn popup_aligns_below_top_taskbar() {
+        let area = WorkArea { left: 0, top: 40, right: 1920, bottom: 1080 };
+        let (x, y) = calc_popup_origin((100, 20), (276, 304), area);
+        assert_eq!(x, 100);
+        // 光标位于顶部任务栏内，顶边对齐 work.top + MARGIN (40 + 8 = 48)
+        assert_eq!(y, 48);
+    }
 }

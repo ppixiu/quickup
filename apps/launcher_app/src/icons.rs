@@ -1,7 +1,8 @@
 //! 搜索结果语义图标与大结果窗分类定义（参考 Listary 文件类型视觉区分）
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::*;
 use launcher_core::ItemKind;
 use launcher_protocol::SearchScope;
@@ -45,17 +46,18 @@ impl FileCategory {
         }
     }
 
-    /// 侧边栏分类对应的语义图标与强调色
+    /// 侧边栏分类对应的语义图标与主题色（随浅色/深色主题自动适配对比度）
     pub fn icon_and_color(self, cx: &App) -> (IconName, Hsla) {
+        let theme = cx.theme();
         match self {
-            Self::All => (IconName::Search, cx.theme().primary),
-            Self::App => (IconName::AppWindow, rgb(0x3b82f6).into()),
-            Self::Folder => (IconName::Folder, rgb(0xf59e0b).into()),
-            Self::Document => (IconName::FileText, rgb(0x0ea5e9).into()),
-            Self::Image => (IconName::Image, rgb(0xec4899).into()),
-            Self::Code => (IconName::FileCode, rgb(0x10b981).into()),
-            Self::Archive => (IconName::Archive, rgb(0xf97316).into()),
-            Self::Media => (IconName::Film, rgb(0x6366f1).into()),
+            Self::All => (IconName::Search, theme.primary),
+            Self::App => (IconName::AppWindow, theme.blue),
+            Self::Folder => (IconName::Folder, theme.yellow),
+            Self::Document => (IconName::FileText, theme.cyan),
+            Self::Image => (IconName::Image, theme.magenta),
+            Self::Code => (IconName::FileCode, theme.green),
+            Self::Archive => (IconName::Archive, theme.warning),
+            Self::Media => (IconName::Film, theme.info),
         }
     }
 
@@ -101,24 +103,20 @@ pub fn render_item_icon(
 ) -> AnyElement {
     if let Some(image) = native_icon {
         return h_flex()
-            .size(px(30.))
+            .size_8()
             .flex_shrink_0()
             .mr_2p5()
             .rounded_md()
             .bg(cx.theme().secondary.opacity(0.55))
             .items_center()
             .justify_center()
-            .child(
-                img(image)
-                    .size(px(22.))
-                    .object_fit(ObjectFit::Contain),
-            )
+            .child(img(image).size_5().object_fit(ObjectFit::Contain))
             .into_any_element();
     }
 
     let (icon, color) = resolve_icon_and_color(kind, name_or_path, cx);
     h_flex()
-        .size(px(30.))
+        .size_8()
         .flex_shrink_0()
         .mr_2p5()
         .rounded_md()
@@ -127,31 +125,22 @@ pub fn render_item_icon(
         .border_color(color.opacity(0.22))
         .items_center()
         .justify_center()
-        .child(Icon::new(icon).size(px(16.)).text_color(color))
+        .child(Icon::new(icon).small().text_color(color))
         .into_any_element()
 }
 
-/// 渲染精致的键盘按键帽徽标（用于底部快捷键引导与高亮行提示）
-pub fn render_keycap(label: &str, cx: &App) -> AnyElement {
-    div()
-        .px_1p5()
-        .py(px(1.))
-        .rounded_sm()
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(cx.theme().border)
-        .text_xs()
-        .text_color(cx.theme().foreground)
-        .child(label.to_string())
-        .into_any_element()
+/// 使用 gpui-kit 标准 `Kbd` 渲染键盘按键帽徽标
+pub fn render_keycap(label: &str, _cx: &App) -> AnyElement {
+    Kbd::label(label.to_string()).into_any_element()
 }
 
 fn resolve_icon_and_color(kind: ItemKind, name_or_path: &str, cx: &App) -> (IconName, Hsla) {
+    let theme = cx.theme();
     match kind {
-        ItemKind::Application => (IconName::AppWindow, rgb(0x3b82f6).into()),
-        ItemKind::Directory => (IconName::Folder, rgb(0xf59e0b).into()),
-        ItemKind::BuiltinCommand => (IconName::Terminal, rgb(0x8b5cf6).into()),
-        ItemKind::Clipboard => (IconName::Clipboard, rgb(0x14b8a6).into()),
+        ItemKind::Application => (IconName::AppWindow, theme.blue),
+        ItemKind::Directory => (IconName::Folder, theme.yellow),
+        ItemKind::BuiltinCommand => (IconName::Terminal, theme.info),
+        ItemKind::Clipboard => (IconName::Clipboard, theme.cyan),
         ItemKind::File => {
             let ext = name_or_path
                 .rsplit('.')
@@ -161,26 +150,20 @@ fn resolve_icon_and_color(kind: ItemKind, name_or_path: &str, cx: &App) -> (Icon
             match ext.as_str() {
                 "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "h"
                 | "hpp" | "cs" | "toml" | "json" | "yaml" | "yml" | "html" | "css" | "sql"
-                | "sh" | "ps1" => (IconName::FileCode, rgb(0x10b981).into()),
+                | "sh" | "ps1" => (IconName::FileCode, theme.green),
                 "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "md" | "txt" | "csv" => {
-                    (IconName::FileText, rgb(0x0ea5e9).into())
+                    (IconName::FileText, theme.cyan)
                 }
                 "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico" | "psd" => {
-                    (IconName::Image, rgb(0xec4899).into())
+                    (IconName::Image, theme.magenta)
                 }
                 "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" => {
-                    (IconName::Archive, rgb(0xf97316).into())
+                    (IconName::Archive, theme.warning)
                 }
-                "mp4" | "mkv" | "avi" | "mov" | "webm" | "flv" => {
-                    (IconName::Film, rgb(0x6366f1).into())
-                }
-                "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" => {
-                    (IconName::Music, rgb(0xa855f7).into())
-                }
-                "exe" | "lnk" | "msi" | "bat" | "cmd" => {
-                    (IconName::AppWindow, rgb(0x3b82f6).into())
-                }
-                _ => (IconName::File, cx.theme().muted_foreground),
+                "mp4" | "mkv" | "avi" | "mov" | "webm" | "flv" => (IconName::Film, theme.info),
+                "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" => (IconName::Music, theme.magenta),
+                "exe" | "lnk" | "msi" | "bat" | "cmd" => (IconName::AppWindow, theme.blue),
+                _ => (IconName::File, theme.muted_foreground),
             }
         }
     }

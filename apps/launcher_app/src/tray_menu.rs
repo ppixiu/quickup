@@ -7,41 +7,55 @@ use crate::icons::render_keycap;
 use crate::quick_bar::extract_native_hwnd;
 use crate::theme_mgr::{app_brand_image, apply_appearance};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex, v_flex};
+use gpui_kit::base::ElementExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use launcher_core::config::ThemePreference;
 use launcher_core::engine::{FileBackendStatus, LauncherEngine};
 use platform_win::{NativeHwnd, SystemThreadHandle};
 use std::sync::Arc;
 
-pub const TRAY_MENU_W: f32 = 286.;
-pub const TRAY_MENU_H: f32 = 368.;
+pub const TRAY_MENU_W: f32 = 276.;
+pub const TRAY_MENU_H: f32 = 304.;
+
+gpui_kit::actions!(tray_menu, [DismissTrayMenu]);
+
+/// 注册托盘弹窗快捷键（Escape 关闭）
+pub fn bind_tray_menu_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", DismissTrayMenu, Some("TrayMenu"))]);
+}
+
+/// 托盘弹窗外部动作回调集合（替代过多裸参数）
+pub struct TrayMenuActions {
+    pub on_toggle_qb: Arc<dyn Fn() + Send + Sync>,
+    pub on_open_full: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
+    pub on_quit: Arc<dyn Fn(&mut App) + Send + Sync>,
+}
 
 pub struct TrayMenuView {
     engine: Arc<LauncherEngine>,
     sys_handle: SystemThreadHandle,
+    focus_handle: FocusHandle,
     hwnd: Option<NativeHwnd>,
     status: FileBackendStatus,
-    on_toggle_qb: Arc<dyn Fn() + Send + Sync>,
-    on_open_full: Arc<dyn Fn(String) + Send + Sync>,
-    on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
-    on_quit: Arc<dyn Fn(&mut App) + Send + Sync>,
+    actions: TrayMenuActions,
+    last_resized_h: Option<Pixels>,
+    last_anchor: Option<(i32, i32)>,
     _sub: Subscription,
 }
 
 impl TrayMenuView {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<LauncherEngine>,
         sys_handle: SystemThreadHandle,
-        on_toggle_qb: Arc<dyn Fn() + Send + Sync>,
-        on_open_full: Arc<dyn Fn(String) + Send + Sync>,
-        on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
-        on_quit: Arc<dyn Fn(&mut App) + Send + Sync>,
+        actions: TrayMenuActions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let hwnd = extract_native_hwnd(window);
+        let focus_handle = cx.focus_handle();
         let sub = cx.observe_window_activation(window, |this, window, _| {
             if !window.is_window_active() {
                 this.hide_self();
@@ -53,22 +67,38 @@ impl TrayMenuView {
             }
             false
         });
-        let status = engine.backend_status();
-        Self {
+        let status = FileBackendStatus {
+            active_name: "正在检查状态…",
+            service_builtin: None,
+            local_builtin: None,
+        };
+        let mut view = Self {
             engine,
             sys_handle,
+            focus_handle,
             hwnd,
             status,
-            on_toggle_qb,
-            on_open_full,
-            on_open_settings,
-            on_quit,
+            actions,
+            last_resized_h: None,
+            last_anchor: None,
             _sub: sub,
-        }
+        };
+        view.refresh_status(cx);
+        view
     }
 
     pub fn hwnd(&self) -> Option<NativeHwnd> {
         self.hwnd
+    }
+
+    /// 记录最近一次右键弹出屏幕坐标，便于内容高度自校准后重新贴边对齐任务栏
+    pub fn set_popup_anchor(&mut self, x: i32, y: i32) {
+        self.last_anchor = Some((x, y));
+    }
+
+    /// 弹出前聚焦托盘菜单根容器以启用键盘导航与 Escape 关闭
+    pub fn focus_menu(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
     }
 
     /// 弹出前后台异步刷新引擎实时状态，零阻塞展示
@@ -121,48 +151,54 @@ impl Render for TrayMenuView {
             self.status.active_name.to_string()
         };
 
-        let menu_row = |id: &'static str,
+        let menu_btn = |id: &'static str,
                         icon: IconName,
                         label: &'static str,
                         hint: Option<String>,
                         danger: bool,
                         cx: &App| {
-            let fg: Hsla = if danger { rgb(0xef4444).into() } else { cx.theme().foreground };
-            let icon_fg: Hsla = if danger { rgb(0xef4444).into() } else { cx.theme().primary };
-            h_flex()
-                .id(id)
+            let icon_fg = if danger {
+                cx.theme().danger
+            } else {
+                cx.theme().primary
+            };
+            let btn = Button::new(id)
                 .w_full()
-                .min_w_0()
-                .px_2p5()
-                .py_1p5()
-                .gap_2()
-                .rounded_md()
                 .justify_between()
-                .items_center()
-                .cursor_pointer()
-                .hover(move |s| {
-                    if danger {
-                        s.bg(hsla(0.0, 0.84, 0.60, 0.14))
-                    } else {
-                        s.bg(cx.theme().accent)
-                    }
-                })
                 .child(
                     h_flex()
-                        .flex_1()
+                        .w_full()
                         .min_w_0()
                         .gap_2()
+                        .justify_between()
                         .items_center()
-                        .child(Icon::new(icon).size(px(15.)).text_color(icon_fg))
-                        .child(div().text_sm().text_color(fg).truncate().child(label)),
-                )
-                .children(hint.map(|h| div().flex_shrink_0().child(render_keycap(&h, cx))))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(Icon::new(icon).small().text_color(icon_fg))
+                                .child(div().text_sm().truncate().child(label)),
+                        )
+                        .children(hint.map(|h| div().flex_shrink_0().child(render_keycap(&h, cx)))),
+                );
+            if danger {
+                btn.danger().ghost()
+            } else {
+                btn.ghost()
+            }
         };
 
+        let view_weak = cx.weak_entity();
         v_flex()
             .id("tray-menu-root")
-            .size_full()
-            .overflow_hidden()
+            .key_context("TrayMenu")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &DismissTrayMenu, _, _| {
+                this.hide_self();
+            }))
+            .w_full()
             .p_2()
             .gap_1()
             .bg(cx.theme().background)
@@ -170,6 +206,43 @@ impl Render for TrayMenuView {
             .border_color(cx.theme().border)
             .rounded_lg()
             .shadow_lg()
+            // 实测内容高度并自动贴合窗口尺寸，彻底消除不同字体/缩放下的底部空白或裁切
+            .on_prepaint(move |bounds, window, cx| {
+                let target_h = bounds.size.height;
+                let viewport_h = window.viewport_size().height;
+                if target_h > px(60.) && (target_h - viewport_h).abs() > px(2.) {
+                    let vw = view_weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let resize_info = vw
+                            .update(cx, |view, _| {
+                                if view
+                                    .last_resized_h
+                                    .is_some_and(|prev| (prev - target_h).abs() <= px(1.))
+                                {
+                                    return None;
+                                }
+                                view.last_resized_h = Some(target_h);
+                                Some((view.hwnd, view.last_anchor))
+                            })
+                            .ok()
+                            .flatten();
+                        if let Some((hwnd_opt, anchor_opt)) = resize_info {
+                            window.resize(size(px(TRAY_MENU_W), target_h));
+                            if let (Some(h), Some((ax, ay))) = (hwnd_opt, anchor_opt)
+                                && platform_win::is_window_visible(h)
+                            {
+                                let _ = platform_win::show_popup_at(
+                                    h,
+                                    ax,
+                                    ay,
+                                    TRAY_MENU_W as i32,
+                                    target_h.as_f32().ceil() as i32,
+                                );
+                            }
+                        }
+                    });
+                }
+            })
             // 顶部品牌与索引引擎实时状态卡片
             .child(
                 h_flex()
@@ -181,73 +254,115 @@ impl Render for TrayMenuView {
                     .bg(cx.theme().secondary.opacity(0.45))
                     .items_center()
                     .children(app_brand_image().map(|brand| {
-                        img(brand).size(px(28.)).rounded_md().object_fit(ObjectFit::Contain)
+                        img(brand)
+                            .size_7()
+                            .rounded_md()
+                            .object_fit(ObjectFit::Contain)
                     }))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child("QuickUp"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("QuickUp"),
+                            )
                             .child(
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(div().size(px(6.)).rounded_full().bg(rgb(0x10b981)))
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(count_text)),
+                                    .child(div().size_1p5().rounded_full().bg(cx.theme().success))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(count_text),
+                                    ),
                             ),
                     ),
             )
             .child(
-                menu_row("tm-toggle", IconName::Search, "显示 / 隐藏快搜框", Some(cfg.hotkeys.quick_bar), false, cx)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| {
-                        this.hide_self();
-                        (this.on_toggle_qb)();
-                    })),
+                menu_btn(
+                    "tm-toggle",
+                    IconName::Search,
+                    "显示 / 隐藏快搜框",
+                    Some(cfg.hotkeys.quick_bar),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.hide_self();
+                    (this.actions.on_toggle_qb)();
+                })),
             )
             .child(
-                menu_row("tm-full", IconName::Folder, "打开全盘浏览大窗", Some("Ctrl+↵".to_string()), false, cx)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| {
-                        this.hide_self();
-                        (this.on_open_full)(String::new());
-                    })),
+                menu_btn(
+                    "tm-full",
+                    IconName::FolderOpen,
+                    "全盘浏览窗口…",
+                    Some("Ctrl+↵".to_string()),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.hide_self();
+                    (this.actions.on_open_full)(String::new());
+                })),
             )
             .child(
-                menu_row("tm-settings", IconName::Settings, "偏好设置与外观", None, false, cx)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                menu_btn("tm-settings", IconName::Settings, "偏好设置…", None, false, cx).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.hide_self();
-                        (this.on_open_settings)(cx);
-                    })),
+                        (this.actions.on_open_settings)(cx);
+                    }),
+                ),
             )
             .child(
-                menu_row(
+                menu_btn(
                     "tm-theme",
-                    IconName::AppWindow,
+                    if is_dark { IconName::Sun } else { IconName::Moon },
                     if is_dark { "切换为浅色模式" } else { "切换为深色模式" },
                     None,
                     false,
                     cx,
                 )
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, _, cx| {
                     this.quick_toggle_theme(cx);
                 })),
             )
             .child(
-                menu_row("tm-rebuild", IconName::Terminal, "立即重建磁盘索引", None, false, cx)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.hide_self();
-                        let eng = this.engine.clone();
-                        cx.background_executor().spawn(async move {
-                            let _ = eng.trigger_index_rebuild();
-                        }).detach();
-                    })),
+                menu_btn(
+                    "tm-rebuild",
+                    IconName::RefreshCw,
+                    "重建磁盘索引",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.hide_self();
+                    let eng = this.engine.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Err(err) = eng.trigger_index_rebuild() {
+                                tracing::error!(error = %err, "托盘触发重建磁盘索引失败");
+                            }
+                        })
+                        .detach();
+                })),
             )
             .child(div().my_1().h(px(1.)).bg(cx.theme().border))
             .child(
-                menu_row("tm-quit", IconName::Archive, "退出 QuickUp", None, true, cx)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                menu_btn("tm-quit", IconName::LogOut, "退出 QuickUp", None, true, cx).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.hide_self();
-                        (this.on_quit)(cx);
-                    })),
+                        (this.actions.on_quit)(cx);
+                    }),
+                ),
             )
     }
 }
