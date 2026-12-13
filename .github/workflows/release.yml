@@ -53,16 +53,16 @@ jobs:
             . -> target
             installer/setup_bin -> installer/setup_bin/target
 
-      - name: Verify lints and tests before release
+      - name: Verify lints and workspace tests before release
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
-          cargo test --manifest-path installer/setup_bin/Cargo.toml
 
-      - name: Build release binaries and self-contained installer
+      - name: Build release binaries, test and build self-contained installer
         shell: pwsh
         run: |
           cargo build --release -p launcher_app -p index_service
+          cargo test --manifest-path installer/setup_bin/Cargo.toml
           cargo build --release --manifest-path installer/setup_bin/Cargo.toml
 
       - name: Package installer, portable archive and SHA256SUMS

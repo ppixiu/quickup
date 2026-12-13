@@ -40,8 +40,8 @@ jobs:
       - name: Run workspace unit & UI tests
         run: cargo test --workspace
 
-      - name: Run installer unit tests
-        run: cargo test --manifest-path installer/setup_bin/Cargo.toml
-
       - name: Build release binaries
         run: cargo build --release -p launcher_app -p index_service
+
+      - name: Run installer unit tests
+        run: cargo test --manifest-path installer/setup_bin/Cargo.toml

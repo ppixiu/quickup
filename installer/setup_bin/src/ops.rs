@@ -16,8 +16,15 @@ pub const APP_VERSION: &str = "1.1.0";
 pub const SERVICE_NAME: &str = "QuickUpIndexService";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(not(test))]
 const LAUNCHER_BYTES: &[u8] = include_bytes!("../../../target/release/quickup.exe");
+#[cfg(test)]
+const LAUNCHER_BYTES: &[u8] = b"";
+
+#[cfg(not(test))]
 const SERVICE_BYTES: &[u8] = include_bytes!("../../../target/release/quickup_index_service.exe");
+#[cfg(test)]
+const SERVICE_BYTES: &[u8] = b"";
 
 /// 已安装旧版 QuickUp 探测信息
 #[derive(Debug, Clone)]
