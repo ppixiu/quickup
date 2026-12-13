@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.0); defaults to current ref"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build, Attest & Publish Release (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = $env:GITHUB_REF_NAME
+          }
+          $ver = $tag.TrimStart('v')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies and artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            installer/setup_bin -> installer/setup_bin/target
+
+      - name: Verify lints and tests before release
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo test --manifest-path installer/setup_bin/Cargo.toml
+
+      - name: Build release binaries and self-contained installer
+        shell: pwsh
+        run: |
+          cargo build --release -p launcher_app -p index_service
+          cargo build --release --manifest-path installer/setup_bin/Cargo.toml
+
+      - name: Package installer, portable archive and SHA256SUMS
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = "release_assets"
+          $portableDir = Join-Path $outDir "QuickUp-$ver-portable"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+
+          $setupFile = Join-Path $outDir "QuickUp-Setup-$ver-x64.exe"
+          Copy-Item -Force "installer/setup_bin/target/release/quickup_setup.exe" $setupFile
+
+          Copy-Item -Force "target/release/quickup.exe" (Join-Path $portableDir "quickup.exe")
+          Copy-Item -Force "target/release/quickup_index_service.exe" (Join-Path $portableDir "quickup_index_service.exe")
+          Set-Content -Path (Join-Path $portableDir "portable.flag") -Value "portable" -Encoding UTF8
+
+          $portableZip = Join-Path $outDir "QuickUp-$ver-portable.zip"
+          Compress-Archive -Path "$portableDir/*" -DestinationPath $portableZip -Force
+          Remove-Item -Recurse -Force $portableDir
+
+          $files = Get-ChildItem -Path $outDir -File | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Value $lines -Encoding UTF8
+          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+      - name: Generate SLSA build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release_assets/QuickUp-Setup-${{ steps.meta.outputs.version }}-x64.exe
+            release_assets/QuickUp-${{ steps.meta.outputs.version }}-portable.zip
+
+      - name: Compose bilingual release notes header
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $repo = "${{ github.repository }}"
+          $sums = (Get-Content "release_assets/SHA256SUMS.txt" -Raw).Trim()
+
+          $notes = @"
+          ## QuickUp $tag (Windows x64)
+
+          ### 简体中文 | 下载与验证
+
+          #### 下载说明
+          - **标准安装版（推荐）**：``QuickUp-Setup-$ver-x64.exe`` — 图形化安装/升级向导，自动注册开机常驻 NTFS 实时文件索引服务（``QuickUpIndexService``），支持同主版本平滑原地升级。
+          - **绿色便携版**：``QuickUp-$ver-portable.zip`` — 解压即用，内置 ``portable.flag``，所有配置与索引快照保存在程序目录 ``data/`` 下。
+
+          #### 来源证明与完整性校验（SLSA Build Provenance）
+          本版本所有发布产物均由 GitHub Actions 自动构建并签发官方 **Build Provenance Attestation**，可通过以下命令验证构建来源与文件哈希：
+
+          ---
+
+          ### English | Download & Verification
+
+          #### Downloads
+          - **Standard Installer (Recommended)**: ``QuickUp-Setup-$ver-x64.exe`` — Graphical install/upgrade wizard that registers the background NTFS real-time indexing Windows Service (``QuickUpIndexService``) and supports seamless in-place upgrades.
+          - **Portable Archive**: ``QuickUp-$ver-portable.zip`` — Extract and run with ``portable.flag`` included; all settings and index snapshots stay inside ``data/``.
+
+          #### Build Provenance & Checksums (SLSA)
+          All release artifacts are built on GitHub Actions with signed **Build Provenance Attestations**. Verify authenticity and SHA-256 checksums with:
+
+          ``````powershell
+          # 1. Verify GitHub Build Provenance Attestation
+          gh attestation verify QuickUp-Setup-$ver-x64.exe --repo $repo
+          gh attestation verify QuickUp-$ver-portable.zip --repo $repo
+
+          # 2. Verify SHA-256 checksum
+          Get-FileHash QuickUp-Setup-$ver-x64.exe -Algorithm SHA256
+          ``````
+
+          <details>
+          <summary>SHA-256 Checksums / 校验摘要 (SHA256SUMS.txt)</summary>
+
+          ``````text
+          $sums
+          ``````
+          </details>
+
+          ---
+          "@
+          Set-Content -Path "release_notes.md" -Value $notes -Encoding UTF8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: QuickUp ${{ steps.meta.outputs.tag }}
+          body_path: release_notes.md
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            release_assets/QuickUp-Setup-${{ steps.meta.outputs.version }}-x64.exe
+            release_assets/QuickUp-${{ steps.meta.outputs.version }}-portable.zip
+            release_assets/SHA256SUMS.txt
