@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! QuickUp Windows 图形化安装与卸载向导（v1.0.2）
+//! QuickUp Windows 图形化安装与卸载向导（v1.1.0）
 //!
 //! 纯原生 Win32 现代控件界面（ComCtl32 v6 + PerMonitorV2 High-DPI + 微软雅黑字体），
 //! 全程无黑框，支持自定义安装路径浏览、服务/快捷方式复选框配置、实时进度条与静默参数 `--silent`。
@@ -641,7 +641,7 @@ unsafe extern "system" fn wnd_proc(
                         let msg = to_wide(if uninstall_mode {
                             "QuickUp 与索引服务已卸载完成。"
                         } else {
-                            "QuickUp v1.0.2 安装成功！\n已部署至目标目录并完成配置。"
+                            "QuickUp v1.1.0 安装成功！\n已部署至目标目录并完成配置。"
                         });
                         let cap = to_wide("QuickUp 安装向导");
                         unsafe { MessageBoxW(Some(hwnd), PCWSTR(msg.as_ptr()), PCWSTR(cap.as_ptr()), MB_OK | MB_ICONINFORMATION) };

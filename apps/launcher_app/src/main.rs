@@ -31,7 +31,7 @@ use tray_menu::bind_tray_menu_keys;
 
 fn main() -> Result<()> {
     // 0. 全局单实例互斥锁：若已有 QuickUp 运行，自动唤起原实例快搜框并静默退出，杜绝双开
-    let Some(single_guard) = platform_win::SingleInstanceGuard::acquire_or_wake_existing() else {
+    let Some(single_guard) = launcher_platform::SingleInstanceGuard::acquire_or_wake_existing() else {
         return Ok(());
     };
     let (wake_tx, wake_rx) = flume::unbounded::<()>();
@@ -68,7 +68,8 @@ fn main() -> Result<()> {
     );
 
     // 3. 启动独立 Win32 热键与系统托盘线程
-    let (sys_handle, sys_rx) = platform_win::spawn_system_thread(cfg.hotkeys.quick_bar.clone())?;
+    let (sys_handle, sys_rx) = launcher_platform::spawn_system_thread(cfg.hotkeys.quick_bar.clone())?;
+    let sys_handle_for_shutdown = sys_handle.clone();
 
     // 4. 启动 GPUI 主渲染循环（显式退出模式确保隐藏/关闭窗口后仍常驻托盘）
     let engine_for_shutdown = engine.clone();
@@ -94,7 +95,8 @@ fn main() -> Result<()> {
             );
         });
 
-    // 主循环退出后再次兜底通知内置索引服务优雅退出，杜绝后台残留进程
+    // 主循环退出后再次兜底通知内置索引服务与 Win32 系统线程优雅退出，杜绝钩子/进程残留
+    sys_handle_for_shutdown.shutdown();
     engine_for_shutdown.shutdown_index_service();
     drop(single_guard);
     Ok(())

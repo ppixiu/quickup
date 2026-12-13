@@ -10,8 +10,8 @@ mod win_service;
 use anyhow::Result;
 use directories::ProjectDirs;
 use file_index::{
-    CompiledExcludeRules, MultiVolumeIndex, build_volumes_streaming, load_snapshot,
-    spawn_usn_watchers,
+    CompiledExcludeRules, MultiVolumeIndex, UsnWatcherManager, build_volumes_streaming,
+    load_snapshot,
 };
 use launcher_protocol::{ExcludeRules, IndexScopeSpec};
 use std::fs;
@@ -76,6 +76,7 @@ async fn run_daemon(
 
     let snapshot_path = data_root.join("index_cache").join("volumes_v1.bin");
     let index = Arc::new(RwLock::new(MultiVolumeIndex::default()));
+    let watcher_mgr = Arc::new(UsnWatcherManager::default());
 
     if let Some((vols, used_ntfs)) = load_snapshot(&snapshot_path) {
         let count: usize = vols.iter().map(|v| v.nodes.len()).sum();
@@ -84,8 +85,10 @@ async fn run_daemon(
     }
 
     let bg_index = index.clone();
+    let bg_watchers = watcher_mgr.clone();
     let snap_for_bg = snapshot_path.clone();
     tokio::task::spawn_blocking(move || {
+        let _guard = bg_watchers.lock_rebuild();
         let started = std::time::Instant::now();
         let default_scope = IndexScopeSpec::default();
         let default_excludes = ExcludeRules::default();
@@ -93,7 +96,7 @@ async fn run_daemon(
             bg_index.write().expect("索引写锁异常").update_excludes(&default_excludes);
         }
         let compiled = CompiledExcludeRules::compile(&default_excludes);
-        let (used_ntfs, watchers) = build_volumes_streaming(&default_scope, &compiled, &bg_index);
+        let (used_ntfs, drives) = build_volumes_streaming(&default_scope, &compiled, &bg_index);
         let stats = {
             let guard = bg_index.read().expect("索引读锁异常");
             if let Err(err) = guard.save_to_snapshot(&snap_for_bg) {
@@ -109,7 +112,7 @@ async fn run_daemon(
             "QuickUp 独立索引服务建库完成"
         );
         if used_ntfs {
-            spawn_usn_watchers(watchers, bg_index);
+            bg_watchers.replace_watchers(drives, bg_index);
         }
     });
 
@@ -117,15 +120,16 @@ async fn run_daemon(
     let allow_ipc_shutdown = !as_service;
     if let Some(stop_rx) = stop_rx {
         tokio::select! {
-            res = pipe_server::serve_named_pipe(index.clone(), allow_ipc_shutdown) => res,
+            res = pipe_server::serve_named_pipe(index.clone(), watcher_mgr.clone(), Some(snapshot_path.clone()), allow_ipc_shutdown) => res,
             _ = stop_rx => {
-                tracing::info!("收到 Windows SCM 停止信号，保存快照并优雅退出");
+                tracing::info!("收到 Windows SCM 停止信号，停止增量监听、保存快照并优雅退出");
+                watcher_mgr.stop_all();
                 let _ = index.read().expect("索引读锁异常").save_to_snapshot(&snapshot_path);
                 Ok(())
             }
         }
     } else {
-        pipe_server::serve_named_pipe(index, allow_ipc_shutdown).await
+        pipe_server::serve_named_pipe(index, watcher_mgr, Some(snapshot_path), allow_ipc_shutdown).await
     }
 }
 

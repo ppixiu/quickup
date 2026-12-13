@@ -2,22 +2,23 @@
 
 use anyhow::{Context, Result};
 use launcher_protocol::{
-    DEFAULT_PIPE_NAME, ExcludeRules, IndexScopeSpec, IndexStats, IpcRequest, IpcResponse,
-    MAX_FRAME_BYTES, SearchRequest, SearchResponse, decode_payload, encode_frame,
+    ExcludeRules, IndexScopeSpec, IndexStats, IpcRequest, IpcResponse, MAX_FRAME_BYTES,
+    SearchRequest, SearchResponse, decode_payload, default_ipc_endpoint, encode_frame,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::sync::Mutex;
 
-/// 复用单条 Named Pipe 长连接的线程安全客户端（服务端未启动时毫秒级快速失败降级）
+/// 读写/控制双通道 Named Pipe 长连接客户端（搜索通道与状态控制通道独立加锁，互不阻塞）
 pub struct IndexServiceClient {
     pipe_name: String,
-    conn: Mutex<Option<File>>,
+    search_conn: Mutex<Option<File>>,
+    control_conn: Mutex<Option<File>>,
 }
 
 impl Default for IndexServiceClient {
     fn default() -> Self {
-        Self::new(DEFAULT_PIPE_NAME)
+        Self::new(default_ipc_endpoint())
     }
 }
 
@@ -25,12 +26,13 @@ impl IndexServiceClient {
     pub fn new(pipe_name: impl Into<String>) -> Self {
         Self {
             pipe_name: pipe_name.into(),
-            conn: Mutex::new(None),
+            search_conn: Mutex::new(None),
+            control_conn: Mutex::new(None),
         }
     }
 
     pub fn search(&self, req: SearchRequest) -> Result<SearchResponse> {
-        match self.request(&IpcRequest::Search(req))? {
+        match self.request_on(&self.search_conn, &IpcRequest::Search(req))? {
             IpcResponse::SearchResult(resp) => Ok(resp),
             IpcResponse::Error(msg) => anyhow::bail!("索引服务返回错误: {msg}"),
             other => anyhow::bail!("索引服务返回了非预期响应: {other:?}"),
@@ -38,7 +40,7 @@ impl IndexServiceClient {
     }
 
     pub fn get_stats(&self) -> Result<IndexStats> {
-        match self.request(&IpcRequest::GetStats)? {
+        match self.request_on(&self.control_conn, &IpcRequest::GetStats)? {
             IpcResponse::Stats(stats) => Ok(stats),
             IpcResponse::Error(msg) => anyhow::bail!("索引服务状态错误: {msg}"),
             other => anyhow::bail!("索引服务返回了非预期状态: {other:?}"),
@@ -46,7 +48,7 @@ impl IndexServiceClient {
     }
 
     pub fn update_excludes(&self, rules: ExcludeRules) -> Result<()> {
-        match self.request(&IpcRequest::UpdateExcludes(rules))? {
+        match self.request_on(&self.control_conn, &IpcRequest::UpdateExcludes(rules))? {
             IpcResponse::Ack => Ok(()),
             IpcResponse::Error(msg) => anyhow::bail!("更新排除规则失败: {msg}"),
             other => anyhow::bail!("非预期响应: {other:?}"),
@@ -54,7 +56,7 @@ impl IndexServiceClient {
     }
 
     pub fn rebuild_index(&self, scope: IndexScopeSpec, excludes: ExcludeRules) -> Result<()> {
-        match self.request(&IpcRequest::RebuildIndex { scope, excludes })? {
+        match self.request_on(&self.control_conn, &IpcRequest::RebuildIndex { scope, excludes })? {
             IpcResponse::Ack => Ok(()),
             IpcResponse::Error(msg) => anyhow::bail!("触发索引重建失败: {msg}"),
             other => anyhow::bail!("非预期响应: {other:?}"),
@@ -62,15 +64,16 @@ impl IndexServiceClient {
     }
 
     pub fn shutdown(&self) -> Result<()> {
-        let _ = self.request(&IpcRequest::Shutdown)?;
-        *self.conn.lock().expect("IPC 客户端锁异常") = None;
+        let _ = self.request_on(&self.control_conn, &IpcRequest::Shutdown)?;
+        *self.control_conn.lock().expect("IPC 控制通道锁异常") = None;
+        *self.search_conn.lock().expect("IPC 检索通道锁异常") = None;
         Ok(())
     }
 
-    /// 发送长度前缀帧并读取响应；若长连接已断开则自动重连一次
-    fn request(&self, req: &IpcRequest) -> Result<IpcResponse> {
+    /// 在指定长连接通道发送长度前缀帧并读取响应；若长连接已断开则自动重连一次
+    fn request_on(&self, channel: &Mutex<Option<File>>, req: &IpcRequest) -> Result<IpcResponse> {
         let frame = encode_frame(req)?;
-        let mut guard = self.conn.lock().expect("IPC 客户端锁异常");
+        let mut guard = channel.lock().expect("IPC 客户端锁异常");
 
         for attempt in 0..2 {
             if guard.is_none() {

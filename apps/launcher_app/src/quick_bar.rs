@@ -17,10 +17,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use launcher_core::actions::ActionContext;
-use launcher_core::engine::{ExecutionEffect, LauncherEngine};
-use launcher_core::{ItemKind, SearchAction, SearchItem};
-use platform_win::NativeHwnd;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use launcher_core::engine::LauncherEngine;
+use launcher_core::{
+    AppCommand, CommandBus, ExecutionMode, ItemKind, SearchAction, SearchItem, UiEffect,
+};
+use launcher_platform::NativeWindowHandle;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,15 +41,6 @@ pub fn bind_quick_bar_keys(cx: &mut App) {
     ]);
 }
 
-/// 从 GPUI `Window` 提取 Windows 原生 `HWND`
-pub fn extract_native_hwnd(window: &Window) -> Option<NativeHwnd> {
-    let handle = HasWindowHandle::window_handle(window).ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::Win32(win32) => Some(NativeHwnd(win32.hwnd.get())),
-        _ => None,
-    }
-}
-
 pub struct QuickBarView {
     engine: Arc<LauncherEngine>,
     icon_cache: Arc<NativeIconCache>,
@@ -65,21 +57,20 @@ pub struct QuickBarView {
     context_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
     /// 最近一次启动记录 `(目标 ID, 时间戳)`，350ms 内防键盘/事件重入导致重复打开
     last_launch: Option<(String, Instant)>,
-    hwnd: Option<NativeHwnd>,
-    open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
-    open_full_cb: Arc<dyn Fn(String) + Send + Sync>,
+    hwnd: Option<NativeWindowHandle>,
+    on_hide_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    cmd_bus: CommandBus,
     _subscriptions: Vec<Subscription>,
 }
 
 impl QuickBarView {
     pub fn new(
         engine: Arc<LauncherEngine>,
-        open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
-        open_full_cb: Arc<dyn Fn(String) + Send + Sync>,
+        cmd_bus: CommandBus,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let hwnd = extract_native_hwnd(window);
+        let hwnd = launcher_platform::extract_native_window_handle(window);
 
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索应用或输入命令（支持拼音首字母）…")
@@ -113,8 +104,8 @@ impl QuickBarView {
 
         // 拦截关闭按钮改为隐藏，由托盘退出统一结束进程
         window.on_window_should_close(cx, move |window, _| {
-            if let Some(h) = extract_native_hwnd(window) {
-                let _ = platform_win::hide_window(h);
+            if let Some(h) = launcher_platform::extract_native_window_handle(window) {
+                let _ = launcher_platform::hide_window(h);
             }
             false
         });
@@ -132,8 +123,8 @@ impl QuickBarView {
             context_menu: None,
             last_launch: None,
             hwnd,
-            open_settings_cb,
-            open_full_cb,
+            on_hide_cb: None,
+            cmd_bus,
             _subscriptions: vec![input_sub, activation_sub],
         };
         view.prefetch_item_icons(cx);
@@ -152,8 +143,13 @@ impl QuickBarView {
         self.icon_cache.prefetch_paths(paths, cx);
     }
 
-    pub fn hwnd(&self) -> Option<NativeHwnd> {
+    pub fn hwnd(&self) -> Option<NativeWindowHandle> {
         self.hwnd
+    }
+
+    /// 注入窗口隐藏回调（用于通知系统线程按需卸载 `WH_MOUSE_LL` 钩子）
+    pub fn set_on_hide(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.on_hide_cb = Some(cb);
     }
 
     /// 唤醒快搜框时保留上次搜索词、按最新 Frecency 重排结果并聚焦输入框
@@ -212,7 +208,10 @@ impl QuickBarView {
     fn hide_bar(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         if let Some(h) = self.hwnd {
-            let _ = platform_win::hide_window(h);
+            let _ = launcher_platform::hide_window(h);
+        }
+        if let Some(cb) = &self.on_hide_cb {
+            cb();
         }
         cx.notify();
     }
@@ -307,11 +306,8 @@ impl QuickBarView {
         self.last_launch = Some((item.id.clone(), now));
         let query = self.input.read(cx).value().to_string();
 
-        // 打开文件/程序涉及 Win32 ShellExecuteW，先立即隐藏窗口再投递至后台线程，杜绝主线程阻塞与重入报错
-        if matches!(
-            item.primary_action,
-            SearchAction::OpenPath(_) | SearchAction::RevealInExplorer(_)
-        ) {
+        // 按条目自身声明的执行模式分流：耗时 I/O 动作先隐藏窗口再投递后台线程，零 UI 阻塞且无需硬编码判断动作变体
+        if item.execution_mode == ExecutionMode::Background {
             self.hide_bar(cx);
             let engine = self.engine.clone();
             cx.background_executor()
@@ -328,12 +324,20 @@ impl QuickBarView {
             .engine
             .execute_action(&item, &item.primary_action, &query)
         {
-            Ok(ExecutionEffect::HideQuickBar) => self.hide_bar(cx),
-            Ok(ExecutionEffect::OpenSettings) => {
+            Ok(UiEffect::HideQuickBar) => self.hide_bar(cx),
+            Ok(UiEffect::Dispatch(cmd)) => {
                 self.hide_bar(cx);
-                (self.open_settings_cb)(cx);
+                self.cmd_bus.dispatch(cmd);
             }
-            Ok(ExecutionEffect::None) => {}
+            Ok(UiEffect::Notify { message, is_error }) => {
+                let note = if is_error {
+                    Notification::error(message)
+                } else {
+                    Notification::info(message)
+                };
+                _window.push_notification(note, cx);
+            }
+            Ok(UiEffect::None) => {}
             Err(err) => {
                 tracing::error!(error = %err, target = %item.title, "执行快搜条目动作失败");
                 _window.push_notification(
@@ -360,7 +364,7 @@ impl Render for QuickBarView {
                 if key == "enter" && ev.keystroke.modifiers.control {
                     let query = this.input.read(cx).value().to_string();
                     this.hide_bar(cx);
-                    (this.open_full_cb)(query);
+                    this.cmd_bus.dispatch(AppCommand::OpenFullWindow { query });
                     cx.stop_propagation();
                     return;
                 }
@@ -541,12 +545,10 @@ fn render_result_row(
 ) -> AnyElement {
     let item = &this.items[idx];
     let is_selected = idx == this.selected_index;
-    let badge = match item.kind {
-        ItemKind::Application => "应用",
-        ItemKind::BuiltinCommand => "命令",
-        ItemKind::File => "文件",
-        ItemKind::Directory => "目录",
-        ItemKind::Clipboard => "剪贴板",
+    let badge: SharedString = if item.badge.is_empty() {
+        item.kind.default_badge().into()
+    } else {
+        item.badge.clone().into()
     };
 
     let item_path = match &item.primary_action {

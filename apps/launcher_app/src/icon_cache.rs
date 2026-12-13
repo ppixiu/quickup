@@ -44,7 +44,7 @@ impl NativeIconCache {
 
     /// 纯只读查询缓存中的原生图标（零副作用，安全供 `render` 调用）
     pub fn get(&self, path: &Path) -> Option<Arc<RenderImage>> {
-        if !platform_win::should_extract_native_icon(path) {
+        if !launcher_platform::should_extract_native_icon(path) {
             return None;
         }
         let mut guard = self.entries.lock().ok()?;
@@ -68,7 +68,7 @@ impl NativeIconCache {
                 return;
             };
             for path in paths {
-                if !platform_win::should_extract_native_icon(&path) {
+                if !launcher_platform::should_extract_native_icon(&path) {
                     continue;
                 }
                 if entries.contains_key(&path) || !pending.insert(path.clone()) {
@@ -89,7 +89,7 @@ impl NativeIconCache {
                     to_load
                         .into_iter()
                         .map(|path| {
-                            let img = platform_win::extract_file_icon(&path).and_then(|icon| {
+                            let img = launcher_platform::extract_file_icon(&path).and_then(|icon| {
                                 let rgba = RgbaImage::from_raw(
                                     icon.width,
                                     icon.height,

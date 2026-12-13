@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "capture_ocr"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "image",
@@ -1119,7 +1119,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clipboard"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1948,7 +1948,7 @@ dependencies = [
 
 [[package]]
 name = "file_index"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -4135,7 +4135,7 @@ checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
 
 [[package]]
 name = "index_service"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -4498,7 +4498,7 @@ dependencies = [
 
 [[package]]
 name = "launcher_app"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -4506,9 +4506,8 @@ dependencies = [
  "gpui-kit",
  "image",
  "launcher_core",
+ "launcher_platform",
  "launcher_protocol",
- "platform_win",
- "raw-window-handle",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -4516,15 +4515,16 @@ dependencies = [
 
 [[package]]
 name = "launcher_core"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "directories",
  "file_index",
+ "flume 0.11.1",
+ "launcher_platform",
  "launcher_protocol",
  "nucleo-matcher",
  "pinyin",
- "platform_win",
  "rusqlite",
  "serde",
  "toml 0.8.23",
@@ -4532,8 +4532,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "launcher_platform"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "flume 0.11.1",
+ "platform_win",
+ "raw-window-handle",
+]
+
+[[package]]
 name = "launcher_protocol"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -6063,7 +6073,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform_win"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "flume 0.11.1",

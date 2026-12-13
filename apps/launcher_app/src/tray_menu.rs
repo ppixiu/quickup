@@ -4,7 +4,6 @@
 //! 展示实时索引服务状态、快捷一键切换深浅色、打开大窗口/设置与优雅退出。
 
 use crate::icons::render_keycap;
-use crate::quick_bar::extract_native_hwnd;
 use crate::theme_mgr::{app_brand_image, apply_appearance};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
@@ -13,7 +12,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, 
 use gpui_kit::*;
 use launcher_core::config::ThemePreference;
 use launcher_core::engine::{FileBackendStatus, LauncherEngine};
-use platform_win::{NativeHwnd, SystemThreadHandle};
+use launcher_core::{AppCommand, CommandBus};
+use launcher_platform::{NativeWindowHandle, SystemThreadHandle};
 use std::sync::Arc;
 
 pub const TRAY_MENU_W: f32 = 276.;
@@ -26,21 +26,13 @@ pub fn bind_tray_menu_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", DismissTrayMenu, Some("TrayMenu"))]);
 }
 
-/// 托盘弹窗外部动作回调集合（替代过多裸参数）
-pub struct TrayMenuActions {
-    pub on_toggle_qb: Arc<dyn Fn() + Send + Sync>,
-    pub on_open_full: Arc<dyn Fn(String) + Send + Sync>,
-    pub on_open_settings: Arc<dyn Fn(&mut App) + Send + Sync>,
-    pub on_quit: Arc<dyn Fn(&mut App) + Send + Sync>,
-}
-
 pub struct TrayMenuView {
     engine: Arc<LauncherEngine>,
     sys_handle: SystemThreadHandle,
+    cmd_bus: CommandBus,
     focus_handle: FocusHandle,
-    hwnd: Option<NativeHwnd>,
+    hwnd: Option<NativeWindowHandle>,
     status: FileBackendStatus,
-    actions: TrayMenuActions,
     last_resized_h: Option<Pixels>,
     last_anchor: Option<(i32, i32)>,
     _sub: Subscription,
@@ -50,11 +42,11 @@ impl TrayMenuView {
     pub fn new(
         engine: Arc<LauncherEngine>,
         sys_handle: SystemThreadHandle,
-        actions: TrayMenuActions,
+        cmd_bus: CommandBus,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let hwnd = extract_native_hwnd(window);
+        let hwnd = launcher_platform::extract_native_window_handle(window);
         let focus_handle = cx.focus_handle();
         let sub = cx.observe_window_activation(window, |this, window, _| {
             if !window.is_window_active() {
@@ -62,8 +54,8 @@ impl TrayMenuView {
             }
         });
         window.on_window_should_close(cx, |window, _| {
-            if let Some(h) = extract_native_hwnd(window) {
-                let _ = platform_win::hide_window(h);
+            if let Some(h) = launcher_platform::extract_native_window_handle(window) {
+                let _ = launcher_platform::hide_window(h);
             }
             false
         });
@@ -75,10 +67,10 @@ impl TrayMenuView {
         let mut view = Self {
             engine,
             sys_handle,
+            cmd_bus,
             focus_handle,
             hwnd,
             status,
-            actions,
             last_resized_h: None,
             last_anchor: None,
             _sub: sub,
@@ -87,7 +79,7 @@ impl TrayMenuView {
         view
     }
 
-    pub fn hwnd(&self) -> Option<NativeHwnd> {
+    pub fn hwnd(&self) -> Option<NativeWindowHandle> {
         self.hwnd
     }
 
@@ -119,11 +111,12 @@ impl TrayMenuView {
 
     fn hide_self(&self) {
         if let Some(h) = self.hwnd {
-            let _ = platform_win::hide_window(h);
+            let _ = launcher_platform::hide_window(h);
         }
+        self.sys_handle.set_mouse_dismiss_enabled(false);
     }
 
-    /// 一键在浅色 / 深色模式间快速切换并同步写入配置
+    /// 一键在浅色 / 深色模式间快速切换并异步写入配置（零阻塞 UI 主线程）
     fn quick_toggle_theme(&mut self, cx: &mut Context<Self>) {
         let mut cfg = self.engine.config_snapshot();
         let next = if cx.theme().is_dark() {
@@ -133,9 +126,16 @@ impl TrayMenuView {
         };
         cfg.appearance.theme_mode = next;
         let appearance = cfg.appearance.clone();
-        let _ = self.engine.update_config(cfg);
         apply_appearance(&appearance, &self.sys_handle, cx);
         self.hide_self();
+        let engine = self.engine.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = engine.update_config(cfg) {
+                    tracing::error!(error = %err, "后台保存主题切换配置失败");
+                }
+            })
+            .detach();
     }
 }
 
@@ -229,9 +229,9 @@ impl Render for TrayMenuView {
                         if let Some((hwnd_opt, anchor_opt)) = resize_info {
                             window.resize(size(px(TRAY_MENU_W), target_h));
                             if let (Some(h), Some((ax, ay))) = (hwnd_opt, anchor_opt)
-                                && platform_win::is_window_visible(h)
+                                && launcher_platform::is_window_visible(h)
                             {
-                                let _ = platform_win::show_popup_at(
+                                let _ = launcher_platform::show_popup_at(
                                     h,
                                     ax,
                                     ay,
@@ -296,7 +296,7 @@ impl Render for TrayMenuView {
                 )
                 .on_click(cx.listener(|this, _, _, _| {
                     this.hide_self();
-                    (this.actions.on_toggle_qb)();
+                    this.cmd_bus.dispatch(AppCommand::ToggleQuickBar);
                 })),
             )
             .child(
@@ -310,14 +310,15 @@ impl Render for TrayMenuView {
                 )
                 .on_click(cx.listener(|this, _, _, _| {
                     this.hide_self();
-                    (this.actions.on_open_full)(String::new());
+                    this.cmd_bus
+                        .dispatch(AppCommand::OpenFullWindow { query: String::new() });
                 })),
             )
             .child(
                 menu_btn("tm-settings", IconName::Settings, "偏好设置…", None, false, cx).on_click(
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, _, _| {
                         this.hide_self();
-                        (this.actions.on_open_settings)(cx);
+                        this.cmd_bus.dispatch(AppCommand::OpenSettings);
                     }),
                 ),
             )
@@ -343,24 +344,17 @@ impl Render for TrayMenuView {
                     false,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, _, _| {
                     this.hide_self();
-                    let eng = this.engine.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Err(err) = eng.trigger_index_rebuild() {
-                                tracing::error!(error = %err, "托盘触发重建磁盘索引失败");
-                            }
-                        })
-                        .detach();
+                    this.cmd_bus.dispatch(AppCommand::RebuildFileIndex);
                 })),
             )
             .child(div().my_1().h(px(1.)).bg(cx.theme().border))
             .child(
                 menu_btn("tm-quit", IconName::LogOut, "退出 QuickUp", None, true, cx).on_click(
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, _, _| {
                         this.hide_self();
-                        (this.actions.on_quit)(cx);
+                        this.cmd_bus.dispatch(AppCommand::QuitApp);
                     }),
                 ),
             )

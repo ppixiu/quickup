@@ -10,5 +10,5 @@ pub mod snapshot;
 
 pub use index::{FileNode, MultiVolumeIndex, VolumeIndex};
 pub use rules::{CompiledExcludeRules, shallow_path_bonus};
-pub use scanner::{build_volumes_streaming, scan_normal_drives_streaming, spawn_usn_watchers};
+pub use scanner::{UsnWatcherManager, build_volumes_streaming, scan_normal_drives_streaming};
 pub use snapshot::{load_snapshot, save_snapshot};

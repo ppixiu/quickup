@@ -46,6 +46,8 @@ pub struct PinyinSlot {
 #[derive(Debug, Clone, Copy)]
 pub struct FlatEntry {
     pub frn: u64,
+    /// 对应 `FileNode.name_off`，用于增量更新/删除后 O(1) 校验条目是否仍存活
+    pub name_off: u32,
     pub lower_off: u32,
     pub lower_len: u16,
     /// `NO_PINYIN` 表示纯 ASCII 文件名；否则指向 `pinyin_slots` 下标
@@ -77,6 +79,10 @@ pub struct VolumeIndex {
     pub pinyin_slots: Vec<PinyinSlot>,
     #[serde(skip)]
     pub pinyin_arena: Vec<u8>,
+    #[serde(skip)]
+    dead_name_bytes: usize,
+    #[serde(skip)]
+    dirty_flat_entries: usize,
 }
 
 impl VolumeIndex {
@@ -92,6 +98,8 @@ impl VolumeIndex {
             lower_arena: Vec::new(),
             pinyin_slots: Vec::new(),
             pinyin_arena: Vec::new(),
+            dead_name_bytes: 0,
+            dirty_flat_entries: 0,
         }
     }
 
@@ -105,7 +113,7 @@ impl VolumeIndex {
         };
         self.name_arena.extend_from_slice(name.as_bytes());
         let flags = if is_dir { FLAG_DIR } else { 0 };
-        self.nodes.insert(
+        if let Some(old) = self.nodes.insert(
             frn,
             FileNode {
                 parent_frn,
@@ -113,11 +121,54 @@ impl VolumeIndex {
                 name_len: name.len() as u16,
                 flags,
             },
-        );
+        ) {
+            self.dead_name_bytes += old.name_len as usize;
+            self.dirty_flat_entries += 1;
+        }
     }
 
     pub fn remove_entry(&mut self, frn: u64) {
-        self.nodes.remove(&frn);
+        if let Some(old) = self.nodes.remove(&frn) {
+            self.dead_name_bytes += old.name_len as usize;
+            self.dirty_flat_entries += 1;
+        }
+    }
+
+    /// 增量新增/更新节点并 O(1) 追加扁平检索项（避免每次 USN 变更全量重算整卷拼音）
+    pub fn upsert_entry_incremental(&mut self, frn: u64, parent_frn: u64, name: &str, is_dir: bool) {
+        self.upsert_entry(frn, parent_frn, name, is_dir);
+        if let Some(&node) = self.nodes.get(&frn) {
+            let mut init_buf = String::with_capacity(32);
+            let mut full_buf = String::with_capacity(64);
+            self.push_flat_entry_for_node(frn, node, &mut init_buf, &mut full_buf);
+        }
+    }
+
+    /// 当脏扁平项过多或 `name_arena` 死区比例过高时，紧凑重整内存池并重建扁平缓存
+    pub fn maybe_compact_and_rebuild(&mut self) -> bool {
+        let need_arena_compact = self.dead_name_bytes >= 2 * 1024 * 1024
+            && self.dead_name_bytes * 4 >= self.name_arena.len();
+        let need_flat_compact = self.dirty_flat_entries >= 1024;
+        if !need_arena_compact && !need_flat_compact {
+            return false;
+        }
+        if need_arena_compact {
+            let mut new_arena = Vec::with_capacity(self.name_arena.len().saturating_sub(self.dead_name_bytes));
+            for node in self.nodes.values_mut() {
+                let start = node.name_off as usize;
+                let end = start + node.name_len as usize;
+                if let Some(raw) = self.name_arena.get(start..end)
+                    && let Ok(new_off) = u32::try_from(new_arena.len())
+                {
+                    new_arena.extend_from_slice(raw);
+                    node.name_off = new_off;
+                }
+            }
+            self.name_arena = new_arena;
+            self.dead_name_bytes = 0;
+        }
+        self.rebuild_flat_cache();
+        true
     }
 }
 
@@ -130,89 +181,133 @@ impl VolumeIndex {
         self.lower_arena.reserve(self.name_arena.len());
         self.pinyin_slots.clear();
         self.pinyin_arena.clear();
+        self.dirty_flat_entries = 0;
 
         let mut init_buf = String::with_capacity(32);
         let mut full_buf = String::with_capacity(64);
+        let snapshot: Vec<(u64, FileNode)> = self.nodes.iter().map(|(&k, &v)| (k, v)).collect();
 
-        for (&frn, &node) in &self.nodes {
-            let start = node.name_off as usize;
-            let end = start + node.name_len as usize;
-            let Some(raw) = self.name_arena.get(start..end) else {
-                continue;
-            };
-            let Ok(name) = std::str::from_utf8(raw) else {
-                continue;
-            };
-            if name.is_empty() {
-                continue;
-            }
-            let Ok(lower_off) = u32::try_from(self.lower_arena.len()) else {
+        for (frn, node) in snapshot {
+            if !self.push_flat_entry_for_node(frn, node, &mut init_buf, &mut full_buf) {
                 break;
-            };
+            }
+        }
+    }
 
-            let pinyin_idx = if name.is_ascii() {
-                for &b in raw {
-                    self.lower_arena.push(b.to_ascii_lowercase());
-                }
-                NO_PINYIN
-            } else {
-                let lowered = name.to_lowercase();
-                self.lower_arena.extend_from_slice(lowered.as_bytes());
-                // 仅对包含汉字的文件名构建紧凑全拼/首字母槽，支持中文拼音秒搜
-                init_buf.clear();
-                full_buf.clear();
-                let mut has_han = false;
-                for ch in name.chars() {
-                    if let Some(py) = ch.to_pinyin() {
-                        has_han = true;
-                        let plain = py.plain();
-                        full_buf.push_str(plain);
-                        if let Some(first) = plain.chars().next() {
-                            init_buf.push(first);
-                        }
-                    } else if ch.is_ascii_alphanumeric() {
-                        let lc = ch.to_ascii_lowercase();
-                        full_buf.push(lc);
-                        init_buf.push(lc);
+    fn push_flat_entry_for_node(
+        &mut self,
+        frn: u64,
+        node: FileNode,
+        init_buf: &mut String,
+        full_buf: &mut String,
+    ) -> bool {
+        let start = node.name_off as usize;
+        let end = start + node.name_len as usize;
+        let Some(raw) = self.name_arena.get(start..end) else {
+            return true;
+        };
+        let Ok(name) = std::str::from_utf8(raw) else {
+            return true;
+        };
+        if name.is_empty() {
+            return true;
+        }
+        let Ok(lower_off) = u32::try_from(self.lower_arena.len()) else {
+            return false;
+        };
+
+        let pinyin_idx = if name.is_ascii() {
+            for &b in raw {
+                self.lower_arena.push(b.to_ascii_lowercase());
+            }
+            NO_PINYIN
+        } else {
+            let lowered = name.to_lowercase();
+            self.lower_arena.extend_from_slice(lowered.as_bytes());
+            init_buf.clear();
+            full_buf.clear();
+            let mut has_han = false;
+            for ch in name.chars() {
+                if let Some(py) = ch.to_pinyin() {
+                    has_han = true;
+                    let plain = py.plain();
+                    full_buf.push_str(plain);
+                    if let Some(first) = plain.chars().next() {
+                        init_buf.push(first);
                     }
+                } else if ch.is_ascii_alphanumeric() {
+                    let lc = ch.to_ascii_lowercase();
+                    full_buf.push(lc);
+                    init_buf.push(lc);
                 }
-                if has_han && !init_buf.is_empty() {
-                    if let (Ok(init_off), Ok(slot_idx)) = (
-                        u32::try_from(self.pinyin_arena.len()),
-                        u32::try_from(self.pinyin_slots.len()),
-                    ) {
-                        self.pinyin_arena.extend_from_slice(init_buf.as_bytes());
-                        let init_len = init_buf.len().min(u16::MAX as usize) as u16;
-                        if let Ok(full_off) = u32::try_from(self.pinyin_arena.len()) {
-                            self.pinyin_arena.extend_from_slice(full_buf.as_bytes());
-                            let full_len = full_buf.len().min(u16::MAX as usize) as u16;
-                            self.pinyin_slots.push(PinyinSlot {
-                                init_off,
-                                init_len,
-                                full_off,
-                                full_len,
-                            });
-                            slot_idx
-                        } else {
-                            NO_PINYIN
-                        }
+            }
+            if has_han && !init_buf.is_empty() {
+                if let (Ok(init_off), Ok(slot_idx)) = (
+                    u32::try_from(self.pinyin_arena.len()),
+                    u32::try_from(self.pinyin_slots.len()),
+                ) {
+                    self.pinyin_arena.extend_from_slice(init_buf.as_bytes());
+                    let init_len = init_buf.len().min(u16::MAX as usize) as u16;
+                    if let Ok(full_off) = u32::try_from(self.pinyin_arena.len()) {
+                        self.pinyin_arena.extend_from_slice(full_buf.as_bytes());
+                        let full_len = full_buf.len().min(u16::MAX as usize) as u16;
+                        self.pinyin_slots.push(PinyinSlot {
+                            init_off,
+                            init_len,
+                            full_off,
+                            full_len,
+                        });
+                        slot_idx
                     } else {
                         NO_PINYIN
                     }
                 } else {
                     NO_PINYIN
                 }
-            };
+            } else {
+                NO_PINYIN
+            }
+        };
 
-            let lower_len = (self.lower_arena.len() - lower_off as usize).min(u16::MAX as usize) as u16;
-            self.flat_entries.push(FlatEntry {
-                frn,
-                lower_off,
-                lower_len,
-                pinyin_idx,
-                flags: node.flags,
-            });
+        let lower_len = (self.lower_arena.len() - lower_off as usize).min(u16::MAX as usize) as u16;
+        self.flat_entries.push(FlatEntry {
+            frn,
+            name_off: node.name_off,
+            lower_off,
+            lower_len,
+            pinyin_idx,
+            flags: node.flags,
+        });
+        true
+    }
+
+    /// O(1) 校验扁平条目是否与当前存活节点一致（过滤增量删除或重命名遗留的旧项）
+    #[inline]
+    pub fn is_flat_entry_live(&self, entry: FlatEntry) -> bool {
+        self.nodes
+            .get(&entry.frn)
+            .is_some_and(|n| n.name_off == entry.name_off)
+    }
+
+    /// 沿父链零分配检查自身或任意祖先目录是否命中排除目录名规则
+    pub fn has_excluded_ancestor_dir(&self, frn: u64, rules: &CompiledExcludeRules) -> bool {
+        if !rules.has_dir_name_rules() {
+            return false;
         }
+        let mut cursor = frn;
+        for _ in 0..64 {
+            let Some(&node) = self.nodes.get(&cursor) else {
+                break;
+            };
+            if node.is_dir() && rules.is_excluded_dir_name(self.name_of(node)) {
+                return true;
+            }
+            if node.parent_frn == self.root_frn || node.parent_frn == cursor {
+                break;
+            }
+            cursor = node.parent_frn;
+        }
+        false
     }
 
     #[inline]
@@ -269,14 +364,15 @@ impl VolumeIndex {
             return None;
         }
         segments.reverse();
+        let sep = std::path::MAIN_SEPARATOR;
         let mut full = String::with_capacity(self.root_prefix.len() + segments.len() * 16);
-        let prefix = self.root_prefix.trim_end_matches('\\');
+        let prefix = self.root_prefix.trim_end_matches(['\\', '/']);
         if !prefix.is_empty() {
             full.push_str(prefix);
         }
         for (i, seg) in segments.into_iter().enumerate() {
             if !full.is_empty() || i > 0 {
-                full.push('\\');
+                full.push(sep);
             }
             full.push_str(seg);
         }
@@ -290,6 +386,7 @@ struct QueryCacheKey {
     extensions: Vec<String>,
     dirs_only: bool,
     sort_mode: SortMode,
+    enable_pinyin: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,9 +479,20 @@ impl MultiVolumeIndex {
         crate::snapshot::save_snapshot(path, &self.volumes, self.used_ntfs)
     }
 
-    pub fn volume_mut(&mut self, idx: usize) -> Option<&mut VolumeIndex> {
+    /// 按卷前缀（如 `"D:"`）定位可变卷引用，彻底避免多卷混合模式下的下标错位
+    pub fn volume_mut_by_prefix(&mut self, prefix: &str) -> Option<&mut VolumeIndex> {
         *self.last_cache.lock().unwrap() = None;
-        self.volumes.get_mut(idx)
+        self.volumes
+            .iter_mut()
+            .find(|v| v.root_prefix.eq_ignore_ascii_case(prefix))
+    }
+
+    /// 只读读取指定卷的 USN 状态 `(next_usn, journal_id)`
+    pub fn volume_usn_state(&self, prefix: &str) -> Option<(i64, u64)> {
+        self.volumes
+            .iter()
+            .find(|v| v.root_prefix.eq_ignore_ascii_case(prefix))
+            .map(|v| (v.next_usn, v.journal_id))
     }
 
     pub fn update_excludes(&mut self, rules: &ExcludeRules) {
@@ -416,6 +524,7 @@ impl MultiVolumeIndex {
             extensions: parsed.extensions.clone(),
             dirs_only: parsed.dirs_only,
             sort_mode: req.scope.sort_mode,
+            enable_pinyin: req.scope.enable_pinyin,
         };
 
         {
@@ -483,7 +592,8 @@ impl MultiVolumeIndex {
                             {
                                 strong_hits += 1;
                                 sub_score + if entry.is_dir() { 25 } else { 0 }
-                            } else if is_ascii_query
+                            } else if req.scope.enable_pinyin
+                                && is_ascii_query
                                 && !probe_ref.is_empty()
                                 && vol.pinyin_of(entry).is_some()
                             {
@@ -517,6 +627,19 @@ impl MultiVolumeIndex {
                             } else {
                                 continue;
                             };
+
+                            if !vol.is_flat_entry_live(entry) {
+                                continue;
+                            }
+                            if vol.has_excluded_ancestor_dir(entry.frn, exclude_rules) {
+                                continue;
+                            }
+                            if exclude_rules.has_path_rules()
+                                && let Some(fp) = vol.resolve_full_path(entry.frn)
+                                && exclude_rules.should_exclude_full_path(&fp)
+                            {
+                                continue;
+                            }
 
                             local_total += 1;
                             let candidate = HitRef {
@@ -777,5 +900,62 @@ mod tests {
             scope: SearchScope::default(),
         });
         assert_eq!(resp.items.first().map(|h| h.full_path.as_str()), Some(r"D:\qx"));
+    }
+
+    #[test]
+    fn incremental_updates_and_excluded_ancestors_work_accurately() {
+        let mut vol = VolumeIndex::new("D:", 5);
+        vol.upsert_entry(10, 5, "node_modules", true);
+        for i in 0..500u64 {
+            vol.upsert_entry(100 + i, 10, &format!("target_{i}.js"), false);
+        }
+        vol.upsert_entry(900, 5, "target_real.js", false);
+
+        let mut idx = MultiVolumeIndex::default();
+        idx.update_excludes(&ExcludeRules::default());
+        idx.set_volumes(vec![vol], true);
+
+        let r1 = idx.search(&SearchRequest {
+            req_id: 1,
+            query: "target".to_string(),
+            limit: 10,
+            offset: 0,
+            scope: SearchScope::default(),
+        });
+        assert_eq!(r1.total_hits, 1);
+        assert_eq!(r1.items.first().map(|h| h.name.as_str()), Some("target_real.js"));
+
+        // 增量重命名与删除，无需全量重建即生效
+        let v = idx.volume_mut_by_prefix("d:").expect("应按卷前缀命中 D:");
+        v.upsert_entry_incremental(900, 5, "项目新名称.rs", false);
+        v.remove_entry(100);
+
+        let r_old = idx.search(&SearchRequest {
+            req_id: 2,
+            query: "target_real".to_string(),
+            limit: 10,
+            offset: 0,
+            scope: SearchScope::default(),
+        });
+        assert_eq!(r_old.total_hits, 0);
+
+        // 拼音开启时可命中，关闭时不命中
+        let r_py_on = idx.search(&SearchRequest {
+            req_id: 3,
+            query: "xmxmc".to_string(),
+            limit: 10,
+            offset: 0,
+            scope: SearchScope { enable_pinyin: true, ..Default::default() },
+        });
+        assert_eq!(r_py_on.items.first().map(|h| h.name.as_str()), Some("项目新名称.rs"));
+
+        let r_py_off = idx.search(&SearchRequest {
+            req_id: 4,
+            query: "xmxmc".to_string(),
+            limit: 10,
+            offset: 0,
+            scope: SearchScope { enable_pinyin: false, ..Default::default() },
+        });
+        assert_eq!(r_py_off.total_hits, 0);
     }
 }

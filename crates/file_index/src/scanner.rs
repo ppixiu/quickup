@@ -5,64 +5,66 @@ use crate::rules::CompiledExcludeRules;
 use launcher_protocol::IndexScopeSpec;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
-/// 流式构建索引：优先 NTFS `FSCTL_ENUM_USN_DATA`（仅扫描已勾选盘符），无权限自动降级逐卷目录遍历
+/// 流式构建索引：按盘优先 NTFS `FSCTL_ENUM_USN_DATA`，单卷无权限或非 NTFS 时立即独立降级目录遍历
 pub fn build_volumes_streaming(
     scope: &IndexScopeSpec,
     excludes: &CompiledExcludeRules,
     index: &Arc<RwLock<MultiVolumeIndex>>,
-) -> (bool, Vec<(char, usize)>) {
-    let mut ntfs_watchers = Vec::new();
+) -> (bool, Vec<char>) {
+    let mut ntfs_drives = Vec::new();
     let mut valid_prefixes = Vec::new();
-    let mut ntfs_count = 0usize;
 
-    #[cfg(windows)]
-    {
-        let wanted_drives = resolve_target_drive_chars(scope);
-        let sys_drive = std::env::var("SystemDrive")
-            .unwrap_or_else(|_| "C:".to_string())
-            .chars()
-            .next()
-            .unwrap_or('C')
-            .to_ascii_uppercase();
+    let sys_drive = std::env::var("SystemDrive")
+        .unwrap_or_else(|_| "C:".to_string())
+        .chars()
+        .next()
+        .unwrap_or('C')
+        .to_ascii_uppercase();
 
-        for drive in wanted_drives {
-            // 若用户对 C 盘选择了“仅常规目录”，优先走轻量目录扫描避免把海量 C:\Windows 塞入内存
-            if drive == sys_drive && scope.c_drive_common_only {
-                scan_c_common_volume(excludes, index);
-                valid_prefixes.push(format!("{drive}:"));
+    for drive in resolve_target_drive_chars(scope) {
+        let prefix = format!("{drive}:");
+        // 若用户对 C 盘选择了“仅常规目录”，优先走轻量目录扫描避免把海量 C:\Windows 塞入内存
+        if drive == sys_drive && scope.c_drive_common_only {
+            scan_c_common_volume(&scope.resolved_c_common_dirs, excludes, index);
+            valid_prefixes.push(prefix);
+            continue;
+        }
+
+        #[cfg(windows)]
+        match scan_ntfs_volume(drive) {
+            Ok(vol) => {
+                tracing::info!(drive = %prefix, entries = vol.nodes.len(), "NTFS USN 单卷建库完成");
+                index.write().expect("索引写锁异常").upsert_volume(vol, true);
+                valid_prefixes.push(prefix);
+                ntfs_drives.push(drive);
                 continue;
             }
-            match scan_ntfs_volume(drive) {
-                Ok(vol) => {
-                    tracing::info!(drive = %format!("{drive}:"), entries = vol.nodes.len(), "NTFS USN 单卷建库完成");
-                    index.write().expect("索引写锁异常").upsert_volume(vol, true);
-                    valid_prefixes.push(format!("{drive}:"));
-                    ntfs_watchers.push((drive, ntfs_count));
-                    ntfs_count += 1;
-                }
-                Err(err) => {
-                    tracing::debug!(drive = %format!("{drive}:"), error = %err, "无 NTFS 卷句柄权限，改由普通权限扫描");
-                }
+            Err(err) => {
+                tracing::debug!(drive = %prefix, error = %err, "单卷无 NTFS 句柄权限或非 NTFS，独立降级普通扫描");
             }
         }
+
+        // 单卷独立降级普通目录扫描，确保混合 NTFS + exFAT/FAT32 盘符绝不漏扫
+        scan_single_drive_normal(drive, excludes, index);
+        valid_prefixes.push(prefix);
     }
 
-    if ntfs_count > 0 {
-        if !scope.custom_dirs.is_empty() {
-            scan_custom_dirs_volume(&scope.custom_dirs, excludes, index);
-            valid_prefixes.push(String::new());
-        }
-        index.write().expect("索引写锁异常").retain_volumes(&valid_prefixes);
-        return (true, ntfs_watchers);
+    if !scope.custom_dirs.is_empty() {
+        scan_custom_dirs_volume(&scope.custom_dirs, excludes, index);
+        valid_prefixes.push(String::new());
     }
 
-    scan_normal_drives_streaming(scope, excludes, index);
-    (false, Vec::new())
+    index
+        .write()
+        .expect("索引写锁异常")
+        .retain_volumes(&valid_prefixes);
+    (!ntfs_drives.is_empty(), ntfs_drives)
 }
 
-/// 纯普通权限按盘逐卷流式扫描（默认仅扫 C 盘常规目录 + 用户勾选盘符，逐卷替换杜绝 200MB 内存尖峰）
+/// 纯普通权限按盘逐卷流式扫描（默认仅扫 C 盘常规目录 + 用户勾选盘符，逐卷替换杜绝内存尖峰）
 pub fn scan_normal_drives_streaming(
     scope: &IndexScopeSpec,
     excludes: &CompiledExcludeRules,
@@ -79,17 +81,9 @@ pub fn scan_normal_drives_streaming(
     for drive in resolve_target_drive_chars(scope) {
         let prefix = format!("{drive}:");
         if drive == sys_drive && scope.c_drive_common_only {
-            scan_c_common_volume(excludes, index);
+            scan_c_common_volume(&scope.resolved_c_common_dirs, excludes, index);
         } else {
-            let root_str = format!("{drive}:\\");
-            let mut vol = VolumeIndex::new(prefix.clone(), 0);
-            let mut next_id: u64 = 1;
-            walk_dir_fast(Path::new(&root_str), 0, 0, &mut next_id, 600_000, excludes, &mut vol);
-            let count = vol.nodes.len();
-            if count > 0 {
-                index.write().expect("索引写锁异常").upsert_volume(vol, false);
-            }
-            tracing::info!(drive = %prefix, entries = count, "普通权限单盘逐卷扫描完成");
+            scan_single_drive_normal(drive, excludes, index);
         }
         valid_prefixes.push(prefix);
     }
@@ -101,6 +95,23 @@ pub fn scan_normal_drives_streaming(
 
     // 清理已被用户取消勾选的旧卷，立即释放对应内存
     index.write().expect("索引写锁异常").retain_volumes(&valid_prefixes);
+}
+
+fn scan_single_drive_normal(
+    drive: char,
+    excludes: &CompiledExcludeRules,
+    index: &Arc<RwLock<MultiVolumeIndex>>,
+) {
+    let prefix = format!("{drive}:");
+    let root_str = format!("{drive}:\\");
+    let mut vol = VolumeIndex::new(prefix.clone(), 0);
+    let mut next_id: u64 = 1;
+    walk_dir_fast(Path::new(&root_str), 0, 0, &mut next_id, 600_000, excludes, &mut vol);
+    let count = vol.nodes.len();
+    if count > 0 {
+        index.write().expect("索引写锁异常").upsert_volume(vol, false);
+    }
+    tracing::info!(drive = %prefix, entries = count, "普通权限单盘逐卷扫描完成");
 }
 
 fn resolve_target_drive_chars(scope: &IndexScopeSpec) -> Vec<char> {
@@ -116,48 +127,68 @@ fn resolve_target_drive_chars(scope: &IndexScopeSpec) -> Vec<char> {
     out
 }
 
-fn scan_c_common_volume(excludes: &CompiledExcludeRules, index: &Arc<RwLock<MultiVolumeIndex>>) {
+fn scan_c_common_volume(
+    resolved_dirs: &[String],
+    excludes: &CompiledExcludeRules,
+    index: &Arc<RwLock<MultiVolumeIndex>>,
+) {
     // (目录路径, 最大扫描深度)：程序目录适度控深，既完整收录应用主程序又不被深层运行时资源淹没
     let mut roots: Vec<(PathBuf, usize)> = Vec::new();
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let base = PathBuf::from(&profile);
-        for sub in ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "OneDrive"] {
-            let p = base.join(sub);
+    if !resolved_dirs.is_empty() {
+        for raw in resolved_dirs {
+            let p = PathBuf::from(raw.trim());
             if p.is_dir() {
-                roots.push((p, 12));
+                let lower = raw.to_ascii_lowercase();
+                let depth = if lower.contains("program files") || lower.contains("\\programs") {
+                    4
+                } else if lower.contains("start menu") || lower.contains("\\public\\") {
+                    6
+                } else {
+                    12
+                };
+                roots.push((p, depth));
             }
         }
-    }
-    if let Ok(pub_dir) = std::env::var("PUBLIC") {
-        let p = PathBuf::from(pub_dir).join("Desktop");
-        if p.is_dir() {
-            roots.push((p, 6));
+    } else {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let base = PathBuf::from(&profile);
+            for sub in ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "OneDrive"] {
+                let p = base.join(sub);
+                if p.is_dir() {
+                    roots.push((p, 12));
+                }
+            }
         }
-    }
-    // 补齐 C 盘核心程序目录（Program Files / Local Programs / 开始菜单），强化程序启动场景覆盖
-    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let p = PathBuf::from(val);
+        if let Ok(pub_dir) = std::env::var("PUBLIC") {
+            let p = PathBuf::from(pub_dir).join("Desktop");
+            if p.is_dir() {
+                roots.push((p, 6));
+            }
+        }
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(val) = std::env::var(env_key) {
+                let p = PathBuf::from(val);
+                if p.is_dir() {
+                    roots.push((p, 4));
+                }
+            }
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local_app).join("Programs");
             if p.is_dir() {
                 roots.push((p, 4));
             }
         }
-    }
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let p = PathBuf::from(local_app).join("Programs");
-        if p.is_dir() {
-            roots.push((p, 4));
-        }
-    }
-    for env_key in ["APPDATA", "ProgramData"] {
-        if let Ok(base) = std::env::var(env_key) {
-            let p = PathBuf::from(base)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs");
-            if p.is_dir() {
-                roots.push((p, 6));
+        for env_key in ["APPDATA", "ProgramData"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let p = PathBuf::from(base)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs");
+                if p.is_dir() {
+                    roots.push((p, 6));
+                }
             }
         }
     }
@@ -291,21 +322,44 @@ fn is_entry_hidden_or_system(entry: &fs::DirEntry) -> bool {
     entry.file_name().to_str().is_some_and(|n| n.starts_with('.'))
 }
 
-/// 后台增量监听线程（占位接入：NTFS 卷运行期定期追平 USN Journal 变更）
-pub fn spawn_usn_watchers(
-    watchers: Vec<(char, usize)>,
-    index: Arc<RwLock<MultiVolumeIndex>>,
-) {
-    #[cfg(windows)]
-    for (drive, vol_idx) in watchers {
-        let idx_ref = index.clone();
-        std::thread::Builder::new()
-            .name(format!("quickup-usn-{drive}"))
-            .spawn(move || run_usn_incremental_loop(drive, vol_idx, idx_ref))
-            .ok();
+/// USN 增量监听生命周期管理器（统一控制重建互斥与旧监听线程安全停机，彻底杜绝线程泄漏）
+#[derive(Default)]
+pub struct UsnWatcherManager {
+    cancel_flag: Mutex<Arc<AtomicBool>>,
+    rebuild_lock: Mutex<()>,
+}
+
+impl UsnWatcherManager {
+    /// 获取重建串行互斥锁，防止并发 `RebuildIndex` 相互踩踏
+    pub fn lock_rebuild(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.rebuild_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
-    #[cfg(not(windows))]
-    let _ = (watchers, index);
+
+    /// 停止全部旧监听线程并按最新 NTFS 盘符列表重启监听
+    pub fn replace_watchers(&self, drives: Vec<char>, index: Arc<RwLock<MultiVolumeIndex>>) {
+        let next_cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut slot = self.cancel_flag.lock().unwrap_or_else(|e| e.into_inner());
+            slot.store(true, Ordering::Release);
+            *slot = next_cancel.clone();
+        }
+        #[cfg(windows)]
+        for drive in drives {
+            let idx_ref = index.clone();
+            let cancel = next_cancel.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("quickup-usn-{drive}"))
+                .spawn(move || run_usn_incremental_loop(drive, idx_ref, cancel));
+        }
+        #[cfg(not(windows))]
+        let _ = (drives, index);
+    }
+
+    /// 优雅停止所有活跃的 USN 增量监听线程
+    pub fn stop_all(&self) {
+        let slot = self.cancel_flag.lock().unwrap_or_else(|e| e.into_inner());
+        slot.store(true, Ordering::Release);
+    }
 }
 
 #[cfg(windows)]
@@ -430,12 +484,12 @@ fn scan_ntfs_volume(drive: char) -> anyhow::Result<VolumeIndex> {
     result
 }
 
-/// 后台增量监听 USN Journal 变更（处理创建、删除与重命名事件）
+/// 后台增量监听 USN Journal 变更（按卷前缀精准定位 + O(1) 增量更新 + 阈值紧凑重建 + 可取消退出）
 #[cfg(windows)]
 fn run_usn_incremental_loop(
     drive: char,
-    vol_idx: usize,
     index: Arc<RwLock<MultiVolumeIndex>>,
+    cancel: Arc<AtomicBool>,
 ) {
     use std::ffi::c_void;
     use std::mem::size_of;
@@ -448,20 +502,28 @@ fn run_usn_incremental_loop(
         USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_RECORD_V2,
     };
 
+    let prefix = format!("{drive}:");
     let Ok(handle) = open_volume_handle(drive) else {
         return;
     };
-    let (mut next_usn, journal_id) = {
-        let mut guard = index.write().unwrap();
-        match guard.volume_mut(vol_idx) {
-            Some(v) => (v.next_usn, v.journal_id),
-            None => return,
+    let Some((mut next_usn, journal_id)) = index.read().unwrap().volume_usn_state(&prefix) else {
+        unsafe {
+            let _ = CloseHandle(handle);
         }
+        return;
     };
     let mut buf = vec![0u8; 32 * 1024];
 
-    loop {
-        std::thread::sleep(Duration::from_millis(800));
+    'watch: loop {
+        for _ in 0..8 {
+            if cancel.load(Ordering::Acquire) {
+                break 'watch;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
         let read_req = READ_USN_JOURNAL_DATA_V0 {
             StartUsn: next_usn,
             ReasonMask: USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME,
@@ -490,7 +552,7 @@ fn run_usn_incremental_loop(
         let mut offset = 8usize;
         let limit = bytes_ret as usize;
         let mut guard = index.write().unwrap();
-        let Some(vol) = guard.volume_mut(vol_idx) else {
+        let Some(vol) = guard.volume_mut_by_prefix(&prefix) else {
             break;
         };
         vol.next_usn = next_usn;
@@ -516,13 +578,13 @@ fn run_usn_incremental_loop(
                     let name = String::from_utf16_lossy(slice);
                     let parent = rec.ParentFileReferenceNumber & 0x0000_FFFF_FFFF_FFFF;
                     let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                    vol.upsert_entry(frn, parent, &name, is_dir);
+                    vol.upsert_entry_incremental(frn, parent, &name, is_dir);
                 }
             }
             offset += rec.RecordLength as usize;
         }
-        // 增量批次应用后同步刷新扁平扫描数组，确保新增/重命名文件立刻可被检索
-        vol.rebuild_flat_cache();
+        // 仅当脏项或 arena 死区达到阈值时才紧凑重整，日常增量变更 O(batch) 完成零卡顿
+        vol.maybe_compact_and_rebuild();
     }
 
     unsafe {

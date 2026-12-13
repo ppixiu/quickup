@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 /// 默认 Windows Named Pipe 通道名称
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\quickup-index-v1";
 
+/// 跨平台默认本地 IPC 端点（Windows 使用 Named Pipe，Unix 使用 Domain Socket）
+pub const fn default_ipc_endpoint() -> &'static str {
+    #[cfg(windows)]
+    {
+        DEFAULT_PIPE_NAME
+    }
+    #[cfg(not(windows))]
+    {
+        "/tmp/quickup-index-v1.sock"
+    }
+}
+
 /// 单帧最大允许负载字节数（32 MiB），防止畸形帧导致内存溢出
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
@@ -34,7 +46,7 @@ impl SortMode {
 }
 
 /// 检索范围过滤与排序条件
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchScope {
     /// 限制扩展名（不含点号，如 "rs"、"pdf"）
     pub extensions: Vec<String>,
@@ -42,6 +54,24 @@ pub struct SearchScope {
     pub dirs_only: bool,
     /// 排序策略
     pub sort_mode: SortMode,
+    /// 是否启用中文拼音与首字母匹配
+    #[serde(default = "default_enable_pinyin")]
+    pub enable_pinyin: bool,
+}
+
+fn default_enable_pinyin() -> bool {
+    true
+}
+
+impl Default for SearchScope {
+    fn default() -> Self {
+        Self {
+            extensions: Vec::new(),
+            dirs_only: false,
+            sort_mode: SortMode::default(),
+            enable_pinyin: true,
+        }
+    }
 }
 
 /// 多模式索引排除规则（支持精确路径、目录名、文件后缀、通配符及隐藏/系统开关）
@@ -87,6 +117,9 @@ pub struct IndexScopeSpec {
     pub indexed_drives: Vec<String>,
     /// 额外添加的自定义扫描目录
     pub custom_dirs: Vec<String>,
+    /// 运行期由登录用户态解析的 C 盘常规目录（解决 LocalSystem 服务无法获取真实 USERPROFILE 的问题）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_c_common_dirs: Vec<String>,
 }
 
 impl Default for IndexScopeSpec {
@@ -95,6 +128,7 @@ impl Default for IndexScopeSpec {
             c_drive_common_only: true,
             indexed_drives: vec!["C:".to_string()],
             custom_dirs: Vec::new(),
+            resolved_c_common_dirs: Vec::new(),
         }
     }
 }

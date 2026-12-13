@@ -45,6 +45,23 @@ pub fn configure_quick_bar_window(handle: NativeHwnd) -> Result<()> {
     Ok(())
 }
 
+/// 记录当前系统前台窗口句柄（供 Phase 3 剪贴板自动粘贴在隐藏快搜框后精准恢复原焦点）
+pub fn current_foreground_window() -> Option<NativeHwnd> {
+    #[cfg(windows)]
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            None
+        } else {
+            Some(NativeHwnd(hwnd.0 as isize))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// 强制将指定窗口拉至前台并获取键盘输入焦点
 pub fn force_foreground(handle: NativeHwnd) -> Result<()> {
     #[cfg(windows)]

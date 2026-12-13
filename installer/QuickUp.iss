@@ -1,6 +1,6 @@
-; QuickUp v1.0.2 Inno Setup 6 标准安装脚本（CI/CD 与二次定制备用）
+; QuickUp v1.1.0 Inno Setup 6 标准安装脚本（CI/CD 与二次定制备用）
 #define MyAppName "QuickUp"
-#define MyAppVersion "1.0.2"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Nookloom"
 #define MyAppExeName "quickup.exe"
 #define MyServiceExeName "quickup_index_service.exe"

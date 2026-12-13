@@ -922,7 +922,7 @@ pub(crate) fn render_storage_page(
                         cx.spawn(async move |cx| {
                             let res = cx
                                 .background_executor()
-                                .spawn(async move { platform_win::open_with_default_app(&target) })
+                                .spawn(async move { launcher_platform::open_with_default_app(&target) })
                                 .await;
                             if let Err(err) = res {
                                 let msg = format!("无法打开目录：{err}");

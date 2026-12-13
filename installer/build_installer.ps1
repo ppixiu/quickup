@@ -5,7 +5,7 @@
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 $DistDir = Join-Path $RepoRoot "dist"
-$PortableDir = Join-Path $DistDir "QuickUp-1.0.2-portable"
+$PortableDir = Join-Path $DistDir "QuickUp-1.1.0-portable"
 
 Push-Location $RepoRoot
 try {
@@ -21,7 +21,7 @@ try {
     New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
     New-Item -ItemType Directory -Force -Path $PortableDir | Out-Null
 
-    $SetupOut = Join-Path $DistDir "QuickUp-Setup-1.0.2-x64.exe"
+    $SetupOut = Join-Path $DistDir "QuickUp-Setup-1.1.0-x64.exe"
     Copy-Item -Force "installer\setup_bin\target\release\quickup_setup.exe" $SetupOut
 
     Copy-Item -Force "target\release\quickup.exe" (Join-Path $PortableDir "quickup.exe")

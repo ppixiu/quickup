@@ -1,17 +1,15 @@
-//! 大结果窗右侧文件详情与内容预览模块
+//! 大结果窗右侧详情与内容预览渲染模块
 //!
-//! 在后台线程异步读取选中条目的元信息、图片缩略图（自动转 BGRA）或纯文本/代码前 4KB 片段，
-//! 零阻塞渲染至可折叠右侧详情栏。
+//! 领域层解析统一委托给 `launcher_core::PreviewRegistry`（避免 UI 层重复实现文件元信息与文本读取），
+//! 本模块仅负责后台 BGRA 图片缩略图解码与 GPUI 面板渲染。
 
 use gpui_kit::*;
 use image::{Frame, RgbaImage};
-use std::fs::File;
-use std::io::Read;
+use launcher_core::{ItemKind, PreviewBody, PreviewPayload};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
-/// 右侧详情栏异步加载结果
+/// 右侧详情栏异步加载结果（可直接渲染至 GPUI 面板）
 #[derive(Clone)]
 pub struct FilePreviewData {
     pub path: PathBuf,
@@ -30,70 +28,58 @@ pub enum PreviewContent {
     Text(String),
 }
 
-/// 在后台线程安全读取文件元信息及缩略图/文本预览（绝不在 UI 主线程执行磁盘 I/O）
-pub fn load_file_preview(path: &Path, name: &str, is_dir: bool) -> FilePreviewData {
-    let meta = std::fs::metadata(path).ok();
-    let size_text = if is_dir {
-        "文件夹".to_string()
-    } else if let Some(m) = &meta {
-        format_bytes(m.len())
-    } else {
-        "无法读取".to_string()
+/// 将微内核解析出的平台无关 `PreviewPayload` 转为可渲染的 `FilePreviewData`（含后台 BGRA 缩略图解码）
+pub fn load_preview_from_payload(
+    path: PathBuf,
+    is_dir: bool,
+    payload: PreviewPayload,
+) -> FilePreviewData {
+    let field = |key: &str, fallback: &str| {
+        payload
+            .fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| fallback.to_string())
     };
-
-    let modified_text = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| format_utc_approx(d.as_secs()))
-        .unwrap_or_else(|| "未知".to_string());
-
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    let kind_label = if is_dir {
-        "目录".to_string()
-    } else if ext.is_empty() {
-        "文件".to_string()
-    } else {
-        format!("{} 文件", ext.to_ascii_uppercase())
+    let content = match payload.body {
+        PreviewBody::None => PreviewContent::None,
+        PreviewBody::Text(snippet) => PreviewContent::Text(snippet),
+        PreviewBody::ImageFile(img_path) => {
+            decode_bgra_thumbnail(&img_path).map_or(PreviewContent::None, PreviewContent::Image)
+        }
     };
-
-    let content = if is_dir {
-        PreviewContent::None
-    } else if is_previewable_image(&ext) && meta.as_ref().is_some_and(|m| m.len() <= 20 * 1024 * 1024) {
-        decode_bgra_thumbnail(path).map_or(PreviewContent::None, PreviewContent::Image)
-    } else if is_previewable_text(&ext) {
-        read_text_snippet(path, 4096).map_or(PreviewContent::None, PreviewContent::Text)
-    } else {
-        PreviewContent::None
-    };
-
     FilePreviewData {
-        path: path.to_path_buf(),
-        name: name.to_string(),
+        path,
+        name: payload.title,
         is_dir,
-        size_text,
-        modified_text,
-        kind_label,
+        size_text: field("大小", "未知"),
+        modified_text: field("修改时间", "未知"),
+        kind_label: payload.kind_label,
         content,
     }
 }
 
-fn is_previewable_image(ext: &str) -> bool {
-    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "bmp" | "ico" | "gif")
-}
-
-fn is_previewable_text(ext: &str) -> bool {
-    matches!(
-        ext,
-        "txt" | "md" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp"
-            | "h" | "hpp" | "cs" | "toml" | "json" | "yaml" | "yml" | "xml" | "html" | "css"
-            | "sql" | "sh" | "ps1" | "bat" | "cmd" | "ini" | "cfg" | "log" | "csv" | "env"
-    )
+/// 便捷封装：直接经由默认 `PreviewRegistry` 解析本地文件预览（供测试与独立预览场景调用）
+#[cfg(test)]
+pub fn load_file_preview(path: &Path, name: &str, is_dir: bool) -> FilePreviewData {
+    use launcher_core::{PreviewRegistry, PreviewTarget};
+    let target = PreviewTarget {
+        id: path.display().to_string(),
+        title: name.to_string(),
+        kind: if is_dir { ItemKind::Directory } else { ItemKind::File },
+        path: Some(path.to_path_buf()),
+        is_dir,
+    };
+    let payload = PreviewRegistry::default()
+        .resolve(&target)
+        .unwrap_or(PreviewPayload {
+            title: name.to_string(),
+            kind_label: "文件".to_string(),
+            fields: Vec::new(),
+            body: PreviewBody::None,
+        });
+    load_preview_from_payload(path.to_path_buf(), is_dir, payload)
 }
 
 fn decode_bgra_thumbnail(path: &Path) -> Option<Arc<RenderImage>> {
@@ -109,91 +95,12 @@ fn decode_bgra_thumbnail(path: &Path) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(buf)])))
 }
 
-fn read_text_snippet(path: &Path, max_bytes: usize) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let mut buf = vec![0u8; max_bytes];
-    let n = file.read(&mut buf).ok()?;
-    buf.truncate(n);
-    // 跳过含 NUL 字节的二进制文件
-    if buf.contains(&0) {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&buf).replace("\r\n", "\n");
-    Some(text)
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    if bytes as f64 >= GB {
-        format!("{:.2} GB", bytes as f64 / GB)
-    } else if bytes as f64 >= MB {
-        format!("{:.2} MB", bytes as f64 / MB)
-    } else if bytes as f64 >= KB {
-        format!("{:.1} KB", bytes as f64 / KB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-/// 查询系统当前本地时区相对 UTC 的偏移秒数（兼容全球时区与夏令时，失败时回退 0）
-fn local_utc_offset_secs(unix_secs: u64) -> i64 {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct FileTime {
-            low: u32,
-            high: u32,
-        }
-        unsafe extern "system" {
-            fn FileTimeToLocalFileTime(lp_ft: *const FileTime, lp_local: *mut FileTime) -> i32;
-        }
-        // Windows FILETIME 纪元为 1601-01-01，与 Unix 纪元相差 11_644_473_600 秒
-        let ticks = (unix_secs.saturating_add(11_644_473_600)).saturating_mul(10_000_000);
-        let utc_ft = FileTime {
-            low: (ticks & 0xFFFF_FFFF) as u32,
-            high: (ticks >> 32) as u32,
-        };
-        let mut local_ft = FileTime { low: 0, high: 0 };
-        let ok = unsafe { FileTimeToLocalFileTime(&utc_ft, &mut local_ft) };
-        if ok != 0 {
-            let local_ticks = ((local_ft.high as u64) << 32) | (local_ft.low as u64);
-            return (local_ticks as i128 - ticks as i128) as i64 / 10_000_000;
-        }
-    }
-    0
-}
-
-/// 将 Unix 秒数转为本机时区的 `YYYY-MM-DD HH:MM`（零额外日期依赖）
-fn format_utc_approx(unix_secs: u64) -> String {
-    let offset = local_utc_offset_secs(unix_secs);
-    let local = (unix_secs as i64 + offset).max(0) as u64;
-    let days = (local / 86_400) as i64;
-    let rem = local % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    // Civil-from-days 算法（Howard Hinnant）
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
-}
-
 use crate::icons::render_item_icon;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
-use launcher_core::ItemKind;
 use launcher_core::actions::ContextAction;
 
 /// 渲染大窗口右侧可折叠文件详情与内容预览栏

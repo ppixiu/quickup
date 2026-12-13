@@ -1,23 +1,22 @@
-//! 单实例窗口编排器（`WindowCoordinator`）
+//! 单实例窗口编排器（`WindowCoordinator` + 统一 `CommandBus` 单点调度）
 //!
-//! 统一管理快搜框（`QuickBar`）、全盘大窗口（`FullWindow`）、偏好设置窗口（`SettingsWindow`）
-//! 及主题自适应托盘弹窗（`TrayMenu`）的生命周期与单实例前激活，保持 `main.rs` 应用壳层职责纯粹。
+//! 统一接收来自全局热键、二次启动唤醒、托盘菜单、快搜框与大结果窗的 `AppCommand`，
+//! 集中管理所有窗口生命周期与系统线程联动，彻底消除跨窗口回调闭包网。
 
 use crate::full_window::FullWindowView;
-use crate::quick_bar::{QuickBarView, extract_native_hwnd};
+use crate::quick_bar::QuickBarView;
 use crate::settings_window::SettingsView;
-use crate::tray_menu::{TRAY_MENU_H, TRAY_MENU_W, TrayMenuActions, TrayMenuView};
+use crate::tray_menu::{TRAY_MENU_H, TRAY_MENU_W, TrayMenuView};
 use gpui_kit::*;
 use launcher_core::engine::LauncherEngine;
-use platform_win::{NativeHwnd, SystemEvent, SystemThreadHandle};
-use std::cell::RefCell;
-use std::rc::Rc;
+use launcher_core::{AppCommand, CommandBus};
+use launcher_platform::{NativeWindowHandle, SystemEvent, SystemThreadHandle};
 use std::sync::Arc;
 
-type SettingsSlot = Rc<RefCell<Option<(AnyWindowHandle, Option<NativeHwnd>)>>>;
-type FullWindowSlot = Rc<RefCell<Option<(AnyWindowHandle, Entity<FullWindowView>, Option<NativeHwnd>)>>>;
+type SettingsSlot = Option<(AnyWindowHandle, Option<NativeWindowHandle>)>;
+type FullWindowSlot = Option<(AnyWindowHandle, Entity<FullWindowView>, Option<NativeWindowHandle>)>;
 
-/// 启动并编排 QuickUp 全部应用窗口与 Win32 系统事件桥接
+/// 启动并编排 QuickUp 全部应用窗口与统一 `CommandBus` 事件循环
 pub fn bootstrap_windows(
     engine: Arc<LauncherEngine>,
     sys_handle: SystemThreadHandle,
@@ -26,47 +25,14 @@ pub fn bootstrap_windows(
     show_on_boot: bool,
     cx: &mut App,
 ) {
-    let qb_hwnd_shared: Rc<RefCell<Option<NativeHwnd>>> = Rc::new(RefCell::new(None));
-    let open_settings_cb = spawn_settings_dispatcher(
-        engine.clone(),
-        sys_handle.clone(),
-        qb_hwnd_shared.clone(),
-        cx,
-    );
-    let open_full_cb = spawn_full_window_dispatcher(
-        engine.clone(),
-        qb_hwnd_shared.clone(),
-        open_settings_cb.clone(),
-        cx,
-    );
+    let (cmd_bus, cmd_rx) = CommandBus::new();
 
-    let quick_bar_task = open_quick_bar_window(
-        engine.clone(),
-        open_settings_cb.clone(),
-        open_full_cb.clone(),
-        cx,
-    );
+    // 1. 将 Win32 系统线程事件与单实例唤醒统一翻译为标准 AppCommand
+    bridge_external_events(sys_rx, wake_rx, cmd_bus.clone(), cx);
 
-    let (tm_toggle_tx, tm_toggle_rx) = flume::unbounded::<()>();
-    let tm_toggle_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let _ = tm_toggle_tx.send(());
-    });
-    let tm_quit_engine = engine.clone();
-    let tm_quit_cb: Arc<dyn Fn(&mut App) + Send + Sync> = Arc::new(move |cx| {
-        tm_quit_engine.shutdown_index_service();
-        cx.quit();
-    });
-    let tray_menu_task = open_tray_menu_window(
-        engine.clone(),
-        sys_handle.clone(),
-        TrayMenuActions {
-            on_toggle_qb: tm_toggle_cb,
-            on_open_full: open_full_cb,
-            on_open_settings: open_settings_cb.clone(),
-            on_quit: tm_quit_cb,
-        },
-        cx,
-    );
+    // 2. 预创建常驻隐藏的快搜框与主题化托盘菜单窗
+    let quick_bar_task = open_quick_bar_window(engine.clone(), cmd_bus.clone(), cx);
+    let tray_menu_task = open_tray_menu_window(engine.clone(), sys_handle.clone(), cmd_bus.clone(), cx);
 
     cx.spawn(async move |cx| {
         let Ok((qb_window, qb_view)) = quick_bar_task.await else {
@@ -78,20 +44,29 @@ pub fn bootstrap_windows(
             w.update(cx, |_, _, cx| v.read(cx).hwnd()).ok().flatten()
         });
         if let Some(h) = tm_hwnd {
-            let _ = platform_win::configure_quick_bar_window(h);
+            let _ = launcher_platform::configure_quick_bar_window(h);
             sys_handle.set_tray_menu_hwnd(h);
         }
 
         let qb_hwnd = qb_window
-            .update(cx, |_, _, cx| qb_view.read(cx).hwnd())
+            .update(cx, |_, _, cx| {
+                let sys_for_hide = sys_handle.clone();
+                qb_view.update(cx, |v, _| {
+                    v.set_on_hide(Arc::new(move || {
+                        sys_for_hide.set_mouse_dismiss_enabled(false);
+                    }));
+                });
+                qb_view.read(cx).hwnd()
+            })
             .ok()
             .flatten();
-        *qb_hwnd_shared.borrow_mut() = qb_hwnd;
+
         if let Some(h) = qb_hwnd {
-            let _ = platform_win::configure_quick_bar_window(h);
+            let _ = launcher_platform::configure_quick_bar_window(h);
             sys_handle.set_quick_bar_hwnd(h);
             if show_on_boot {
-                let _ = platform_win::show_and_focus_window(h);
+                let _ = launcher_platform::show_and_focus_window(h);
+                sys_handle.set_mouse_dismiss_enabled(true);
             }
         }
         if show_on_boot {
@@ -101,16 +76,16 @@ pub fn bootstrap_windows(
             });
         }
 
-        spawn_wake_and_toggle_loops(qb_hwnd, qb_window, qb_view.clone(), wake_rx, tm_toggle_rx, cx);
-        run_system_event_loop(
-            sys_rx,
+        run_command_loop(
+            cmd_rx,
+            cmd_bus,
+            engine,
+            sys_handle,
             qb_hwnd,
             qb_window,
             qb_view,
             tm_hwnd,
             tray_menu_pair,
-            open_settings_cb,
-            engine,
             cx,
         )
         .await;
@@ -118,93 +93,41 @@ pub fn bootstrap_windows(
     .detach();
 }
 
-fn spawn_settings_dispatcher(
-    engine: Arc<LauncherEngine>,
-    sys_handle: SystemThreadHandle,
-    qb_hwnd: Rc<RefCell<Option<NativeHwnd>>>,
+fn bridge_external_events(
+    sys_rx: flume::Receiver<SystemEvent>,
+    wake_rx: flume::Receiver<()>,
+    cmd_bus: CommandBus,
     cx: &mut App,
-) -> Arc<dyn Fn(&mut App) + Send + Sync> {
-    let slot: SettingsSlot = Rc::new(RefCell::new(None));
-    let (tx, rx) = flume::unbounded::<()>();
-    cx.spawn(async move |cx| {
-        while rx.recv_async().await.is_ok() {
-            if let Some(qb) = *qb_hwnd.borrow() {
-                let _ = platform_win::hide_window(qb);
-            }
-            if let Some(h) = slot.borrow().as_ref().and_then(|(_, hwnd)| *hwnd) {
-                let _ = platform_win::show_normal_and_focus(h);
-                continue;
-            }
-            let eng = engine.clone();
-            let sys = sys_handle.clone();
-            let task = cx.update(|cx| open_settings_window(eng, sys, cx));
-            if let Ok((handle, _)) = task.await {
-                let hwnd = handle
-                    .update(cx, |_, window, _| extract_native_hwnd(window))
-                    .ok()
-                    .flatten();
-                *slot.borrow_mut() = Some((handle, hwnd));
-            }
+) {
+    let wake_bus = cmd_bus.clone();
+    cx.spawn(async move |_| {
+        while wake_rx.recv_async().await.is_ok() {
+            wake_bus.dispatch(AppCommand::ShowQuickBar);
         }
     })
     .detach();
-    Arc::new(move |_| {
-        let _ = tx.send(());
-    })
-}
 
-fn spawn_full_window_dispatcher(
-    engine: Arc<LauncherEngine>,
-    qb_hwnd: Rc<RefCell<Option<NativeHwnd>>>,
-    open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
-    cx: &mut App,
-) -> Arc<dyn Fn(String) + Send + Sync> {
-    let slot: FullWindowSlot = Rc::new(RefCell::new(None));
-    let (tx, rx) = flume::unbounded::<String>();
-    cx.spawn(async move |cx| {
-        while let Ok(query) = rx.recv_async().await {
-            if let Some(qb) = *qb_hwnd.borrow() {
-                let _ = platform_win::hide_window(qb);
-            }
-            let existing = slot.borrow().clone();
-            if let Some((handle, view, hwnd)) = existing {
-                if let Some(h) = hwnd {
-                    let _ = platform_win::show_normal_and_focus(h);
-                }
-                let _ = handle.update(cx, |_, window, cx| {
-                    view.update(cx, |v, cx| v.set_query_and_focus(query, window, cx));
-                });
-                continue;
-            }
-            let eng = engine.clone();
-            let st_cb = open_settings_cb.clone();
-            let task = cx.update(|cx| open_full_window(eng, query, st_cb, cx));
-            if let Ok((handle, view)) = task.await {
-                let hwnd = handle
-                    .update(cx, |_, window, cx| {
-                        window.activate_window();
-                        view.update(cx, |v, cx| v.focus_input(window, cx));
-                        extract_native_hwnd(window)
-                    })
-                    .ok()
-                    .flatten();
-                if let Some(h) = hwnd {
-                    let _ = platform_win::show_normal_and_focus(h);
-                }
-                *slot.borrow_mut() = Some((handle, view, hwnd));
-            }
+    cx.spawn(async move |_| {
+        while let Ok(ev) = sys_rx.recv_async().await {
+            let cmd = match ev {
+                SystemEvent::ToggleQuickBar => AppCommand::ToggleQuickBar,
+                SystemEvent::OpenTrayMenu { x, y } => AppCommand::OpenTrayMenu { x, y },
+                SystemEvent::StartCapture => AppCommand::StartScreenCapture,
+                SystemEvent::PinClipboard => AppCommand::PinFromClipboard,
+                SystemEvent::OpenClipboardHistory => AppCommand::OpenClipboardHistory,
+                SystemEvent::OpenSettings => AppCommand::OpenSettings,
+                SystemEvent::QuitApp => AppCommand::QuitApp,
+                SystemEvent::ClipboardChanged { .. } => continue,
+            };
+            cmd_bus.dispatch(cmd);
         }
     })
     .detach();
-    Arc::new(move |query| {
-        let _ = tx.send(query);
-    })
 }
 
 fn open_quick_bar_window(
     engine: Arc<LauncherEngine>,
-    open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
-    open_full_cb: Arc<dyn Fn(String) + Send + Sync>,
+    cmd_bus: CommandBus,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<QuickBarView>)>> {
     let bounds = Bounds::centered(None, size(px(680.), px(460.)), cx);
@@ -219,16 +142,14 @@ fn open_quick_bar_window(
             ..Default::default()
         },
         cx,
-        move |window, cx| {
-            cx.new(|cx| QuickBarView::new(engine, open_settings_cb, open_full_cb, window, cx))
-        },
+        move |window, cx| cx.new(|cx| QuickBarView::new(engine, cmd_bus, window, cx)),
     )
 }
 
 fn open_tray_menu_window(
     engine: Arc<LauncherEngine>,
     sys_handle: SystemThreadHandle,
-    actions: TrayMenuActions,
+    cmd_bus: CommandBus,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<TrayMenuView>)>> {
     let bounds = Bounds::centered(None, size(px(TRAY_MENU_W), px(TRAY_MENU_H)), cx);
@@ -243,7 +164,7 @@ fn open_tray_menu_window(
             ..Default::default()
         },
         cx,
-        move |window, cx| cx.new(|cx| TrayMenuView::new(engine, sys_handle, actions, window, cx)),
+        move |window, cx| cx.new(|cx| TrayMenuView::new(engine, sys_handle, cmd_bus, window, cx)),
     )
 }
 
@@ -267,7 +188,7 @@ fn open_settings_window(
 fn open_full_window(
     engine: Arc<LauncherEngine>,
     initial_query: String,
-    open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
+    cmd_bus: CommandBus,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<FullWindowView>)>> {
     let bounds = Bounds::centered(None, size(px(1160.), px(680.)), cx);
@@ -278,80 +199,103 @@ fn open_full_window(
             ..Default::default()
         },
         cx,
-        move |window, cx| {
-            cx.new(|cx| FullWindowView::new(engine, initial_query, open_settings_cb, window, cx))
-        },
+        move |window, cx| cx.new(|cx| FullWindowView::new(engine, initial_query, cmd_bus, window, cx)),
     )
 }
 
-fn spawn_wake_and_toggle_loops(
-    qb_hwnd: Option<NativeHwnd>,
-    qb_window: AnyWindowHandle,
-    qb_view: Entity<QuickBarView>,
-    wake_rx: flume::Receiver<()>,
-    tm_toggle_rx: flume::Receiver<()>,
-    cx: &mut AsyncApp,
-) {
-    let qb_view_wake = qb_view.clone();
-    cx.spawn(async move |cx| {
-        while wake_rx.recv_async().await.is_ok() {
-            if let Some(h) = qb_hwnd {
-                let _ = platform_win::show_and_focus_window(h);
-                let _ = qb_window.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    qb_view_wake.update(cx, |view, cx| view.on_show(window, cx));
-                });
-            }
-        }
-    })
-    .detach();
-
-    cx.spawn(async move |cx| {
-        while tm_toggle_rx.recv_async().await.is_ok() {
-            if let Some(h) = qb_hwnd {
-                if platform_win::is_window_visible(h) {
-                    let _ = platform_win::hide_window(h);
-                } else {
-                    let _ = platform_win::show_and_focus_window(h);
-                    let _ = qb_window.update(cx, |_, window, cx| {
-                        window.activate_window();
-                        qb_view.update(cx, |view, cx| view.on_show(window, cx));
-                    });
-                }
-            }
-        }
-    })
-    .detach();
-}
-
 #[allow(clippy::too_many_arguments)]
-async fn run_system_event_loop(
-    sys_rx: flume::Receiver<SystemEvent>,
-    qb_hwnd: Option<NativeHwnd>,
+async fn run_command_loop(
+    cmd_rx: flume::Receiver<AppCommand>,
+    cmd_bus: CommandBus,
+    engine: Arc<LauncherEngine>,
+    sys_handle: SystemThreadHandle,
+    qb_hwnd: Option<NativeWindowHandle>,
     qb_window: AnyWindowHandle,
     qb_view: Entity<QuickBarView>,
-    tm_hwnd: Option<NativeHwnd>,
+    tm_hwnd: Option<NativeWindowHandle>,
     tray_menu_pair: Option<(AnyWindowHandle, Entity<TrayMenuView>)>,
-    open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
-    engine: Arc<LauncherEngine>,
     cx: &mut AsyncApp,
 ) {
-    while let Ok(event) = sys_rx.recv_async().await {
-        match event {
-            SystemEvent::ToggleQuickBar => {
-                if let Some(h) = qb_hwnd {
-                    if platform_win::is_window_visible(h) {
-                        let _ = platform_win::hide_window(h);
-                    } else {
-                        let _ = platform_win::show_and_focus_window(h);
-                        let _ = qb_window.update(cx, |_, window, cx| {
-                            window.activate_window();
-                            qb_view.update(cx, |view, cx| view.on_show(window, cx));
-                        });
-                    }
+    let mut settings_slot: SettingsSlot = None;
+    let mut full_slot: FullWindowSlot = None;
+
+    let show_qb = |cx: &mut AsyncApp| {
+        if let Some(h) = qb_hwnd {
+            let _ = launcher_platform::show_and_focus_window(h);
+            sys_handle.set_mouse_dismiss_enabled(true);
+            let _ = qb_window.update(cx, |_, window, cx| {
+                window.activate_window();
+                qb_view.update(cx, |view, cx| view.on_show(window, cx));
+            });
+        }
+    };
+    let hide_qb = || {
+        if let Some(h) = qb_hwnd {
+            let _ = launcher_platform::hide_window(h);
+            sys_handle.set_mouse_dismiss_enabled(false);
+        }
+    };
+
+    while let Ok(cmd) = cmd_rx.recv_async().await {
+        match cmd {
+            AppCommand::ToggleQuickBar => {
+                if qb_hwnd.is_some_and(launcher_platform::is_window_visible) {
+                    hide_qb();
+                } else {
+                    show_qb(cx);
                 }
             }
-            SystemEvent::OpenTrayMenu { x, y } => {
+            AppCommand::ShowQuickBar => show_qb(cx),
+            AppCommand::HideQuickBar => hide_qb(),
+            AppCommand::OpenFullWindow { query } => {
+                hide_qb();
+                if let Some((handle, view, hwnd)) = &full_slot {
+                    if let Some(h) = *hwnd {
+                        let _ = launcher_platform::show_normal_and_focus(h);
+                    }
+                    let _ = handle.update(cx, |_, window, cx| {
+                        view.update(cx, |v, cx| v.set_query_and_focus(query, window, cx));
+                    });
+                    continue;
+                }
+                let eng = engine.clone();
+                let bus = cmd_bus.clone();
+                let task = cx.update(|cx| open_full_window(eng, query, bus, cx));
+                if let Ok((handle, view)) = task.await {
+                    let hwnd = handle
+                        .update(cx, |_, window, cx| {
+                            window.activate_window();
+                            view.update(cx, |v, cx| v.focus_input(window, cx));
+                            launcher_platform::extract_native_window_handle(window)
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(h) = hwnd {
+                        let _ = launcher_platform::show_normal_and_focus(h);
+                    }
+                    full_slot = Some((handle, view, hwnd));
+                }
+            }
+            AppCommand::OpenSettings => {
+                hide_qb();
+                if let Some((_, Some(h))) = &settings_slot {
+                    let _ = launcher_platform::show_normal_and_focus(*h);
+                    continue;
+                }
+                let eng = engine.clone();
+                let sys = sys_handle.clone();
+                let task = cx.update(|cx| open_settings_window(eng, sys, cx));
+                if let Ok((handle, _)) = task.await {
+                    let hwnd = handle
+                        .update(cx, |_, window, _| {
+                            launcher_platform::extract_native_window_handle(window)
+                        })
+                        .ok()
+                        .flatten();
+                    settings_slot = Some((handle, hwnd));
+                }
+            }
+            AppCommand::OpenTrayMenu { x, y } => {
                 if let (Some(h), Some((tm_win, tm_view))) = (tm_hwnd, &tray_menu_pair) {
                     let _ = tm_win.update(cx, |_, _, cx| {
                         tm_view.update(cx, |view, cx| {
@@ -359,29 +303,43 @@ async fn run_system_event_loop(
                             view.refresh_status(cx);
                         });
                     });
-                    let _ = platform_win::show_popup_at(
-                        h,
-                        x,
-                        y,
-                        TRAY_MENU_W as i32,
-                        TRAY_MENU_H as i32,
-                    );
-                    // 注意：不要在此调用 window.activate_window()，否则 gpui-fast-windows 首次会消费
-                    // initial_placement 将预创建隐藏窗从任务栏瞬移回屏幕中央；前台激活已由 show_popup_at 完成。
+                    let _ = launcher_platform::show_popup_at(h, x, y, TRAY_MENU_W as i32, TRAY_MENU_H as i32);
+                    sys_handle.set_mouse_dismiss_enabled(true);
                     let _ = tm_win.update(cx, |_, window, cx| {
                         tm_view.update(cx, |view, cx| view.focus_menu(window, cx));
                     });
                 }
             }
-            SystemEvent::OpenSettings => {
-                cx.update(|cx| (open_settings_cb)(cx));
+            AppCommand::RefreshApps => {
+                let eng = engine.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let count = eng.refresh_apps();
+                        tracing::info!(count, "命令总线已后台刷新本机应用索引");
+                    })
+                    .detach();
             }
-            SystemEvent::QuitApp => {
+            AppCommand::RebuildFileIndex => {
+                let eng = engine.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(err) = eng.trigger_index_rebuild() {
+                            tracing::error!(error = %err, "命令总线触发重建磁盘索引失败");
+                        }
+                    })
+                    .detach();
+            }
+            AppCommand::StartScreenCapture
+            | AppCommand::PinFromClipboard
+            | AppCommand::OpenClipboardHistory => {
+                tracing::info!(?cmd, "收到扩展功能命令（待 Phase 3/4 功能模块接入）");
+            }
+            AppCommand::QuitApp => {
+                sys_handle.shutdown();
                 engine.shutdown_index_service();
                 cx.update(|cx| cx.quit());
                 break;
             }
-            _ => {}
         }
     }
 }

@@ -255,7 +255,40 @@ fn scan_registry_app_paths(seen: &mut HashSet<String>, out: &mut Vec<DiscoveredA
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         let raw = String::from_utf16_lossy(&buf[..end]);
-        let cleaned = raw.trim().trim_matches('"');
+        let expanded = if val_type == reg_expand {
+            expand_env_vars(&raw)
+        } else {
+            raw
+        };
+        let cleaned = expanded.trim().trim_matches('"');
         (!cleaned.is_empty()).then(|| PathBuf::from(cleaned))
+    }
+
+    /// 展开 Windows 注册表 `REG_EXPAND_SZ` 中的 `%VAR%` 环境变量引用
+    fn expand_env_vars(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(start) = rest.find('%') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            if let Some(end) = after.find('%') {
+                let var_name = &after[..end];
+                if !var_name.is_empty()
+                    && let Ok(val) = std::env::var(var_name)
+                {
+                    out.push_str(&val);
+                } else {
+                    out.push('%');
+                    out.push_str(var_name);
+                    out.push('%');
+                }
+                rest = &after[end + 1..];
+            } else {
+                out.push_str(&rest[start..]);
+                return out;
+            }
+        }
+        out.push_str(rest);
+        out
     }
 }

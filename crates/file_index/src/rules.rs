@@ -99,6 +99,29 @@ impl CompiledExcludeRules {
         self.matches_glob(lower_name)
     }
 
+    /// 判断单个目录名称是否命中目录名排除规则（零堆分配）
+    #[inline]
+    pub fn is_excluded_dir_name(&self, name: &str) -> bool {
+        if self.ignore_hidden_and_system && name.starts_with('$') {
+            return true;
+        }
+        self.dir_names_lower
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(name))
+    }
+
+    /// 是否配置了基于目录名的排除规则或系统隐藏目录过滤
+    #[inline]
+    pub fn has_dir_name_rules(&self) -> bool {
+        self.ignore_hidden_and_system || !self.dir_names_lower.is_empty()
+    }
+
+    /// 是否配置了精确路径前缀排除规则
+    #[inline]
+    pub fn has_path_rules(&self) -> bool {
+        !self.paths_lower.is_empty()
+    }
+
     /// 完整路径回溯后检查精确路径排除与目录名排除（专用于 NTFS MFT 无剪枝全量索引）
     pub fn should_exclude_full_path(&self, full_path: &str) -> bool {
         if self.paths_lower.is_empty() && self.dir_names_lower.is_empty() {

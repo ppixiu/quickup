@@ -193,28 +193,28 @@ impl ContextActionProvider for CoreFileActionProvider {
         };
         let outcome = match action_id {
             "core.open" => {
-                platform_win::open_with_default_app(path)?;
+                launcher_platform::open_with_default_app(path)?;
                 ActionOutcome { message: None, hide_quick_bar: true }
             }
             "core.run_as_admin" => {
-                platform_win::run_as_admin(path)?;
+                launcher_platform::run_as_admin(path)?;
                 ActionOutcome { message: None, hide_quick_bar: true }
             }
             "core.reveal" => {
-                platform_win::reveal_in_explorer(path)?;
+                launcher_platform::reveal_in_explorer(path)?;
                 ActionOutcome { message: None, hide_quick_bar: true }
             }
             "core.copy_path" => {
-                platform_win::copy_text_to_clipboard(&path.display().to_string())?;
+                launcher_platform::copy_text_to_clipboard(&path.display().to_string())?;
                 ActionOutcome { message: Some("已复制完整路径".to_string()), hide_quick_bar: true }
             }
             "core.copy_name" => {
                 let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| ctx.title.clone());
-                platform_win::copy_text_to_clipboard(&name)?;
+                launcher_platform::copy_text_to_clipboard(&name)?;
                 ActionOutcome { message: Some("已复制文件名".to_string()), hide_quick_bar: true }
             }
             "core.properties" => {
-                platform_win::show_file_properties(path)?;
+                launcher_platform::show_file_properties(path)?;
                 ActionOutcome { message: None, hide_quick_bar: true }
             }
             _ => return Ok(None),

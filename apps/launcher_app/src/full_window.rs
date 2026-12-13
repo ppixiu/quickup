@@ -5,10 +5,9 @@
 use crate::icon_cache::{NativeIconCache, global_icon_cache};
 use crate::icons::{FileCategory, render_item_icon, render_keycap};
 use crate::preview_panel::{
-    FilePreviewData, build_context_popup_menu, load_file_preview, render_popup_menu_layer,
+    FilePreviewData, build_context_popup_menu, load_preview_from_payload, render_popup_menu_layer,
     render_preview_panel,
 };
-use crate::quick_bar::extract_native_hwnd;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _, Toggle, ToggleGroup, ToggleVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -26,7 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use launcher_core::actions::ActionContext;
 use launcher_core::engine::{FileBackendStatus, LauncherEngine};
-use launcher_core::{ItemKind, SearchAction};
+use launcher_core::{AppCommand, CommandBus, ItemKind, SearchAction};
 use launcher_protocol::{FileHit, SearchResponse, SearchScope, SortMode};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,7 +73,7 @@ pub struct FullWindowView {
     last_launch: Option<(String, Instant)>,
     backend_status: FileBackendStatus,
     notice: Option<SharedString>,
-    open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
+    cmd_bus: CommandBus,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -82,7 +81,7 @@ impl FullWindowView {
     pub fn new(
         engine: Arc<LauncherEngine>,
         initial_query: String,
-        open_settings_cb: Arc<dyn Fn(&mut App) + Send + Sync>,
+        cmd_bus: CommandBus,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -115,8 +114,8 @@ impl FullWindowView {
 
         // 拦截关闭按钮改为异步隐藏复用，保持单实例
         window.on_window_should_close(cx, |window, _| {
-            if let Some(h) = extract_native_hwnd(window) {
-                let _ = platform_win::hide_window(h);
+            if let Some(h) = launcher_platform::extract_native_window_handle(window) {
+                let _ = launcher_platform::hide_window(h);
             }
             false
         });
@@ -148,7 +147,7 @@ impl FullWindowView {
             last_launch: None,
             backend_status,
             notice: None,
-            open_settings_cb,
+            cmd_bus,
             _subscriptions: vec![input_sub, activation_sub],
         };
         view.run_fresh_query(&initial_query, true, cx);
@@ -348,7 +347,7 @@ impl FullWindowView {
             cx.spawn(async move |_, cx| {
                 let res = cx
                     .background_executor()
-                    .spawn(async move { platform_win::open_with_default_app(&path) })
+                    .spawn(async move { launcher_platform::open_with_default_app(&path) })
                     .await;
                 if let Err(err) = res {
                     let msg = format!("无法打开“{title}”：{err}");
@@ -368,7 +367,7 @@ impl FullWindowView {
             cx.spawn(async move |_, cx| {
                 let res = cx
                     .background_executor()
-                    .spawn(async move { platform_win::reveal_in_explorer(&path) })
+                    .spawn(async move { launcher_platform::reveal_in_explorer(&path) })
                     .await;
                 if let Err(err) = res {
                     let msg = format!("无法在资源管理器中定位：{err}");
@@ -449,8 +448,8 @@ impl FullWindowView {
                             .small()
                             .outline()
                             .label("索引设置…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                (this.open_settings_cb)(cx);
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.cmd_bus.dispatch(AppCommand::OpenSettings);
                             })),
                     ),
             )
@@ -474,17 +473,36 @@ impl FullWindowView {
         };
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let epoch = self.preview_gen;
+        let engine = self.engine.clone();
+        let kind = if self.category == FileCategory::App {
+            ItemKind::Application
+        } else if hit.is_dir {
+            ItemKind::Directory
+        } else {
+            ItemKind::File
+        };
         self._preview_task = Some(cx.spawn(async move |this, cx| {
             let path = PathBuf::from(&hit.full_path);
+            let target = launcher_core::PreviewTarget {
+                id: hit.full_path.clone(),
+                title: hit.name.clone(),
+                kind,
+                path: Some(path.clone()),
+                is_dir: hit.is_dir,
+            };
             let data = cx
                 .background_executor()
-                .spawn(async move { load_file_preview(&path, &hit.name, hit.is_dir) })
+                .spawn(async move {
+                    engine
+                        .resolve_preview(&target)
+                        .map(|payload| load_preview_from_payload(path, hit.is_dir, payload))
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.preview_gen != epoch {
                     return;
                 }
-                view.preview_data = Some(data);
+                view.preview_data = data;
                 cx.notify();
             });
         }));
@@ -650,8 +668,8 @@ impl Render for FullWindowView {
             .on_action(cx.listener(|this, _: &FullHide, window, cx| {
                 if this.context_menu.is_some() {
                     this.dismiss_context_menu(window, cx);
-                } else if let Some(h) = extract_native_hwnd(window) {
-                    let _ = platform_win::hide_window(h);
+                } else if let Some(h) = launcher_platform::extract_native_window_handle(window) {
+                    let _ = launcher_platform::hide_window(h);
                 }
             }))
             .size_full()
@@ -952,7 +970,7 @@ fn render_hit_row(
                     cx.spawn(async move |_, cx| {
                         let res = cx
                             .background_executor()
-                            .spawn(async move { platform_win::open_with_default_app(&target) })
+                            .spawn(async move { launcher_platform::open_with_default_app(&target) })
                             .await;
                         if let Err(err) = res {
                             let msg = format!("无法打开“{title}”：{err}");
@@ -1013,7 +1031,7 @@ fn render_hit_row(
                                 let res = cx
                                     .background_executor()
                                     .spawn(async move {
-                                        platform_win::reveal_in_explorer(&target)
+                                        launcher_platform::reveal_in_explorer(&target)
                                     })
                                     .await;
                                 if let Err(err) = res {

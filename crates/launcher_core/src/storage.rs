@@ -12,9 +12,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// 当前数据库结构版本号
 const LATEST_SCHEMA_VERSION: i32 = 1;
 
-/// 线程安全的本地 SQLite 存储封装
+type UsageRecord = (i64, i64);
+type PrefixBindingMap = HashMap<String, HashMap<String, UsageRecord>>;
+
+/// 线程安全的本地 SQLite 存储封装（内置写通内存缓存，检索热路径零 SQLite 读盘）
 pub struct Storage {
     conn: Mutex<Connection>,
+    frecency_cache: Mutex<HashMap<String, UsageRecord>>,
+    bindings_cache: Mutex<PrefixBindingMap>,
 }
 
 impl Storage {
@@ -45,9 +50,47 @@ impl Storage {
 
         let storage = Self {
             conn: Mutex::new(conn),
+            frecency_cache: Mutex::new(HashMap::new()),
+            bindings_cache: Mutex::new(HashMap::new()),
         };
         storage.migrate()?;
+        storage.warm_cache()?;
         Ok(storage)
+    }
+
+    /// 启动时一次性加载 Frecency 与关键词绑定至内存写通缓存
+    fn warm_cache(&self) -> Result<()> {
+        let conn = self.conn.lock().expect("SQLite 连接锁异常");
+        {
+            let mut cache = self.frecency_cache.lock().expect("Frecency 缓存锁异常");
+            let mut stmt = conn.prepare("SELECT target_id, use_count, last_used_ms FROM frecency_stats")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+            })?;
+            for row in rows {
+                let (id, count, last_ms) = row?;
+                cache.insert(id, (count, last_ms));
+            }
+        }
+        {
+            let mut cache = self.bindings_cache.lock().expect("绑定缓存锁异常");
+            let mut stmt = conn.prepare(
+                "SELECT query_prefix, target_id, hit_count, last_used_ms FROM query_bindings",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (prefix, id, count, last_ms) = row?;
+                cache.entry(prefix).or_default().insert(id, (count, last_ms));
+            }
+        }
+        Ok(())
     }
 
     /// 基于 `PRAGMA user_version` 的轻量幂等迁移
@@ -111,54 +154,53 @@ impl Storage {
             )
             .context("更新 query_bindings 失败")?;
         }
+        drop(conn);
+
+        // 写通更新内存缓存，保证后续检索零磁盘读取即反映最新使用频次
+        {
+            let mut cache = self.frecency_cache.lock().expect("Frecency 缓存锁异常");
+            let entry = cache.entry(target_id.to_string()).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = now_ms;
+        }
+        if !normalized_prefix.is_empty() {
+            let mut cache = self.bindings_cache.lock().expect("绑定缓存锁异常");
+            let entry = cache
+                .entry(normalized_prefix)
+                .or_default()
+                .entry(target_id.to_string())
+                .or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = now_ms;
+        }
         Ok(())
     }
 
-    /// 一次性拉取 Frecency 综合加分映射（时间衰减基础分 + 同前缀历史命中强提权）
+    /// 一次性拉取 Frecency 综合加分映射（纯内存计算：时间衰减基础分 + 同前缀历史命中强提权）
     pub fn load_frecency_scores(&self, query_prefix: &str) -> Result<HashMap<String, i64>> {
         let now_ms = current_unix_ms();
         let normalized_prefix = query_prefix.trim().to_ascii_lowercase();
-        let conn = self.conn.lock().expect("SQLite 连接锁异常");
         let mut scores = HashMap::new();
 
-        // 1. 读取全局使用频次并按 7 天半衰期折算时间衰减分
+        // 1. 从内存缓存读取全局使用频次并按 7 天半衰期折算时间衰减分
         {
-            let mut stmt = conn.prepare(
-                "SELECT target_id, use_count, last_used_ms FROM frecency_stats",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, count, last_ms) = row?;
-                // 频次衰减分 + 最近访问鲜度分（确保刚打开过的软件在空查询时立即可见于顶部）
+            let cache = self.frecency_cache.lock().expect("Frecency 缓存锁异常");
+            scores.reserve(cache.len());
+            for (id, &(count, last_ms)) in cache.iter() {
                 let freq_bonus = compute_decayed_bonus(count, last_ms, now_ms, 200);
                 let recency_bonus = compute_recency_bonus(last_ms, now_ms);
-                scores.insert(id, freq_bonus + recency_bonus);
+                scores.insert(id.clone(), freq_bonus + recency_bonus);
             }
         }
 
         // 2. 若用户输入非空，对“曾在该关键词下选中过”的目标给予强提权
         if !normalized_prefix.is_empty() {
-            let mut stmt = conn.prepare(
-                "SELECT target_id, hit_count, last_used_ms
-                 FROM query_bindings WHERE query_prefix = ?1",
-            )?;
-            let rows = stmt.query_map(params![normalized_prefix], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, count, last_ms) = row?;
-                let prefix_bonus = 400 + compute_decayed_bonus(count, last_ms, now_ms, 120);
-                *scores.entry(id).or_insert(0) += prefix_bonus;
+            let cache = self.bindings_cache.lock().expect("绑定缓存锁异常");
+            if let Some(entries) = cache.get(&normalized_prefix) {
+                for (id, &(count, last_ms)) in entries {
+                    let prefix_bonus = 400 + compute_decayed_bonus(count, last_ms, now_ms, 120);
+                    *scores.entry(id.clone()).or_insert(0) += prefix_bonus;
+                }
             }
         }
 

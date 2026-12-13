@@ -3,7 +3,6 @@
 //! 左侧五分页侧边栏 + 右侧可视化配置控件，支持防误触底层快捷键录制、系统全局冲突探测、
 //! 本机逻辑盘符自动检测与勾选、C 盘常规目录开关、五模式排除规则及解耦右键菜单开关。
 
-use crate::quick_bar::extract_native_hwnd;
 use crate::settings_pages::{
     render_appearance_page, render_general_page, render_index_scope_page, render_rules_page,
     render_storage_page,
@@ -22,9 +21,9 @@ use gpui_kit::*;
 use launcher_core::config::AppearanceConfig;
 use launcher_core::engine::{FileBackendStatus, LauncherEngine};
 use launcher_protocol::{ExcludeRules, IndexScopeSpec};
-use platform_win::{
-    HotkeyConflict, HotkeyRecordEvent, LogicalDriveInfo, SystemThreadHandle, detect_logical_drives,
-    parse_hotkey_binding,
+use launcher_platform::{
+    HotkeyAction, HotkeyConflict, HotkeyRecordEvent, LogicalDriveInfo, SystemThreadHandle,
+    detect_logical_drives, parse_hotkey_binding,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -177,8 +176,8 @@ impl SettingsView {
                     cx.notify();
                 }
             });
-            if let Some(h) = extract_native_hwnd(window) {
-                let _ = platform_win::hide_window(h);
+            if let Some(h) = launcher_platform::extract_native_window_handle(window) {
+                let _ = launcher_platform::hide_window(h);
             }
             false
         });
@@ -189,7 +188,7 @@ impl SettingsView {
             service_builtin: None,
             local_builtin: None,
         };
-        let actual_autostart = cfg.general.auto_start || platform_win::is_auto_start_enabled();
+        let actual_autostart = cfg.general.auto_start || launcher_platform::is_auto_start_enabled();
         let mut view = Self {
             engine,
             sys_handle,
@@ -363,7 +362,7 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
-                .spawn(async { platform_win::pick_folder_dialog("选择要加入索引的目录") })
+                .spawn(async { launcher_platform::pick_folder_dialog("选择要加入索引的目录") })
                 .await;
             if let Some(path) = picked {
                 let dir_str = path.display().to_string();
@@ -384,7 +383,7 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
-                .spawn(async { platform_win::pick_folder_dialog("选择要精确排除的目录") })
+                .spawn(async { launcher_platform::pick_folder_dialog("选择要精确排除的目录") })
                 .await;
             if let Some(path) = picked {
                 let dir_str = path.display().to_string();
@@ -475,24 +474,44 @@ impl SettingsView {
         next.appearance = self.appearance.clone();
         next.hotkeys.quick_bar = self.recorded_hotkey.clone();
 
-        if let Err(err) = self.engine.update_config(next) {
-            self.status_is_error = true;
-            self.status_msg = Some(format!("保存配置失败: {err}").into());
-            cx.notify();
-            return;
-        }
-        apply_appearance(&self.appearance, &self.sys_handle, cx);
-        self.refresh_index_stats(cx);
-        if let Err(err) = self.sys_handle.update_quick_bar_hotkey(&self.recorded_hotkey) {
-            self.status_is_error = true;
-            self.status_msg = Some(format!("配置已保存，但热更新快捷键失败: {err}").into());
-        } else {
-            self.status_is_error = false;
-            self.status_msg = Some(
-                format!("设置已保存（快捷键 {}、盘符与排除规则已生效）", self.recorded_hotkey).into(),
-            );
-        }
+        let engine = self.engine.clone();
+        let appearance = self.appearance.clone();
+        let recorded_hotkey = self.recorded_hotkey.clone();
+        self.status_is_error = false;
+        self.status_msg = Some("正在保存设置…".into());
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let save_res = cx
+                .background_executor()
+                .spawn(async move { engine.update_config(next) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Err(err) = save_res {
+                    view.status_is_error = true;
+                    view.status_msg = Some(format!("保存配置失败: {err}").into());
+                    cx.notify();
+                    return;
+                }
+                apply_appearance(&appearance, &view.sys_handle, cx);
+                view.refresh_index_stats(cx);
+                if let Err(err) = view
+                    .sys_handle
+                    .update_hotkey(HotkeyAction::ToggleQuickBar, &recorded_hotkey)
+                {
+                    view.status_is_error = true;
+                    view.status_msg = Some(format!("配置已保存，但热更新快捷键失败: {err}").into());
+                } else {
+                    view.status_is_error = false;
+                    view.status_msg = Some(
+                        format!("设置已保存（快捷键 {recorded_hotkey}、盘符与排除规则已生效）")
+                            .into(),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn refresh_index_stats(&mut self, cx: &mut Context<Self>) {
@@ -674,8 +693,8 @@ impl Render for SettingsView {
                     this.cancel_recording(cx);
                 } else {
                     this.revert_unsaved_appearance(cx);
-                    if let Some(h) = extract_native_hwnd(window) {
-                        let _ = platform_win::hide_window(h);
+                    if let Some(h) = launcher_platform::extract_native_window_handle(window) {
+                        let _ = launcher_platform::hide_window(h);
                     }
                     cx.notify();
                 }
@@ -757,7 +776,7 @@ impl Render for SettingsView {
                                                     let res = cx
                                                         .background_executor()
                                                         .spawn(async move {
-                                                            platform_win::open_with_default_app(&dir)
+                                                            launcher_platform::open_with_default_app(&dir)
                                                         })
                                                         .await;
                                                     if let Err(err) = res {

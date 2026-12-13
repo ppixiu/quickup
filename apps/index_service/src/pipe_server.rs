@@ -4,10 +4,11 @@
 //! 确保普通权限 `launcher_app` 不会触发 `ERROR_ACCESS_DENIED (os error 5)`。
 
 use anyhow::{Context, Result};
-use file_index::{MultiVolumeIndex, build_volumes_streaming, spawn_usn_watchers};
+use file_index::{MultiVolumeIndex, UsnWatcherManager, build_volumes_streaming};
 use launcher_protocol::{
     DEFAULT_PIPE_NAME, IpcRequest, IpcResponse, MAX_FRAME_BYTES, decode_payload, encode_frame,
 };
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -66,14 +67,25 @@ fn create_pipe_instance(pipe_name: &str, first: bool) -> std::io::Result<NamedPi
 /// 启动 Named Pipe 服务端主循环，持续接受来自 `launcher_app` 的并发连接
 pub async fn serve_named_pipe(
     index: Arc<RwLock<MultiVolumeIndex>>,
+    watcher_mgr: Arc<UsnWatcherManager>,
+    snapshot_path: Option<PathBuf>,
     allow_ipc_shutdown: bool,
 ) -> Result<()> {
-    serve_named_pipe_on(DEFAULT_PIPE_NAME, index, allow_ipc_shutdown).await
+    serve_named_pipe_on(
+        DEFAULT_PIPE_NAME,
+        index,
+        watcher_mgr,
+        snapshot_path,
+        allow_ipc_shutdown,
+    )
+    .await
 }
 
 pub async fn serve_named_pipe_on(
     pipe_name: &str,
     index: Arc<RwLock<MultiVolumeIndex>>,
+    watcher_mgr: Arc<UsnWatcherManager>,
+    snapshot_path: Option<PathBuf>,
     allow_ipc_shutdown: bool,
 ) -> Result<()> {
     #[cfg(windows)]
@@ -103,8 +115,13 @@ pub async fn serve_named_pipe_on(
             server = create_pipe_instance(pipe_name, false).context("预创建下一管道实例失败")?;
 
             let index_ref = index.clone();
+            let watchers_ref = watcher_mgr.clone();
+            let snap_ref = snapshot_path.clone();
             tokio::spawn(async move {
-                if let Err(err) = handle_client(connected, index_ref, allow_ipc_shutdown).await {
+                if let Err(err) =
+                    handle_client(connected, index_ref, watchers_ref, snap_ref, allow_ipc_shutdown)
+                        .await
+                {
                     tracing::debug!(error = %err, "管道客户端连接结束");
                 }
             });
@@ -122,6 +139,8 @@ pub async fn serve_named_pipe_on(
 async fn handle_client(
     mut pipe: NamedPipeServer,
     index: Arc<RwLock<MultiVolumeIndex>>,
+    watcher_mgr: Arc<UsnWatcherManager>,
+    snapshot_path: Option<PathBuf>,
     allow_ipc_shutdown: bool,
 ) -> Result<()> {
     let mut len_buf = [0u8; 4];
@@ -146,13 +165,14 @@ async fn handle_client(
                 let _ = pipe.flush().await;
                 if allow_ipc_shutdown {
                     tracing::info!("收到 Shutdown 指令，独立索引进程即将优雅退出");
+                    watcher_mgr.stop_all();
                     std::process::exit(0);
                 } else {
                     tracing::debug!("Windows Service 模式忽略用户端 Shutdown 指令，保持常驻");
                     continue;
                 }
             }
-            Ok(req) => dispatch_request(req, &index),
+            Ok(req) => dispatch_request(req, &index, &watcher_mgr, &snapshot_path).await,
             Err(err) => IpcResponse::Error(format!("解码请求失败: {err}")),
         };
 
@@ -163,12 +183,24 @@ async fn handle_client(
     Ok(())
 }
 
-fn dispatch_request(req: IpcRequest, index: &Arc<RwLock<MultiVolumeIndex>>) -> IpcResponse {
+async fn dispatch_request(
+    req: IpcRequest,
+    index: &Arc<RwLock<MultiVolumeIndex>>,
+    watcher_mgr: &Arc<UsnWatcherManager>,
+    snapshot_path: &Option<PathBuf>,
+) -> IpcResponse {
     match req {
         IpcRequest::Search(search_req) => {
-            // 只读锁并发检索，避免阻塞状态查询或其他并发请求
-            let resp = index.read().expect("索引读锁异常").search(&search_req);
-            IpcResponse::SearchResult(resp)
+            // 离 Tokio 异步工作线程执行 CPU 密集型多卷并行检索，避免阻塞 I/O 事件循环
+            let idx = index.clone();
+            match tokio::task::spawn_blocking(move || {
+                idx.read().expect("索引读锁异常").search(&search_req)
+            })
+            .await
+            {
+                Ok(resp) => IpcResponse::SearchResult(resp),
+                Err(err) => IpcResponse::Error(format!("后台检索任务异常: {err}")),
+            }
         }
         IpcRequest::Cancel { .. } => IpcResponse::Ack,
         IpcRequest::GetStats => {
@@ -185,12 +217,22 @@ fn dispatch_request(req: IpcRequest, index: &Arc<RwLock<MultiVolumeIndex>>) -> I
                 guard.update_excludes(&excludes);
                 guard.compiled_excludes()
             };
-            // 在后台线程按盘逐卷流式重建索引，避免阻塞当前 IPC 管道响应
+            // 串行化后台逐卷重建、安全替换 USN 监听线程并落盘快照
             let bg_index = index.clone();
+            let bg_watchers = watcher_mgr.clone();
+            let snap = snapshot_path.clone();
             tokio::task::spawn_blocking(move || {
-                let (used_ntfs, watchers) = build_volumes_streaming(&scope, &compiled, &bg_index);
+                let _rebuild_guard = bg_watchers.lock_rebuild();
+                let (used_ntfs, drives) = build_volumes_streaming(&scope, &compiled, &bg_index);
                 if used_ntfs {
-                    spawn_usn_watchers(watchers, bg_index);
+                    bg_watchers.replace_watchers(drives, bg_index.clone());
+                } else {
+                    bg_watchers.stop_all();
+                }
+                if let Some(path) = snap
+                    && let Err(err) = bg_index.read().expect("索引读锁异常").save_to_snapshot(&path)
+                {
+                    tracing::warn!(error = %err, "重建后落盘索引快照失败");
                 }
             });
             IpcResponse::Ack
@@ -215,8 +257,9 @@ mod tests {
 
         let srv_pipe = pipe_name.clone();
         let srv_idx = index.clone();
+        let srv_watchers = Arc::new(UsnWatcherManager::default());
         let server_task = tokio::spawn(async move {
-            let _ = serve_named_pipe_on(&srv_pipe, srv_idx, true).await;
+            let _ = serve_named_pipe_on(&srv_pipe, srv_idx, srv_watchers, None, true).await;
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;

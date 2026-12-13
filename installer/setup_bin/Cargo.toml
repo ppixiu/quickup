@@ -2,7 +2,7 @@
 
 [package]
 name = "quickup_setup"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2024"
 
 [dependencies.windows]

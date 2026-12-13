@@ -123,6 +123,18 @@ impl Default for HotkeysConfig {
     }
 }
 
+impl HotkeysConfig {
+    /// 声明式映射全局热键动作到配置字符串（供多热键注册表统一同步）
+    pub fn spec_for(&self, action: launcher_platform::HotkeyAction) -> &str {
+        match action {
+            launcher_platform::HotkeyAction::ToggleQuickBar => &self.quick_bar,
+            launcher_platform::HotkeyAction::StartCapture => &self.capture,
+            launcher_platform::HotkeyAction::PinClipboard => &self.pin,
+            launcher_platform::HotkeyAction::OpenClipboardHistory => &self.clipboard,
+        }
+    }
+}
+
 /// 检索行为、自研索引范围、多模式排除与右键菜单可配置项分组
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

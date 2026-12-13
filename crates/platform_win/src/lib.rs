@@ -28,10 +28,12 @@ pub use shell::{
     run_as_admin, show_file_properties, trim_process_working_set,
 };
 pub use single_instance::SingleInstanceGuard;
-pub use system_thread::{HotkeyRecordEvent, SystemThreadHandle, spawn_system_thread};
+pub use system_thread::{
+    HotkeyAction, HotkeyRecordEvent, SystemThreadHandle, spawn_system_thread,
+};
 pub use window::{
-    configure_quick_bar_window, force_foreground, hide_window, is_window_visible,
-    show_and_focus_window, show_normal_and_focus, show_popup_at,
+    configure_quick_bar_window, current_foreground_window, force_foreground, hide_window,
+    is_window_visible, show_and_focus_window, show_normal_and_focus, show_popup_at,
 };
 
 /// 由独立 Win32 系统线程产生、经 `flume` 通道送往 GPUI 主线程的系统事件

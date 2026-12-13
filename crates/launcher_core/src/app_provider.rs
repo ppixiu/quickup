@@ -1,12 +1,13 @@
 //! 本机应用程序检索提供者（支持英文模糊 + 中文全拼/首字母匹配）
 
-use crate::{ItemKind, SearchAction, SearchItem, SearchProvider};
+use crate::{ExecutionMode, ItemKind, SearchAction, SearchItem, SearchProvider};
 use anyhow::Result;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use pinyin::ToPinyin;
-use platform_win::{DiscoveredApp, scan_installed_apps};
+use launcher_platform::{DiscoveredApp, scan_installed_apps};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
 /// 预计算好拼音索引的单个应用缓存项
@@ -23,7 +24,7 @@ struct IndexedApp {
 /// 进程内常驻的应用程序检索提供者
 pub struct AppSearchProvider {
     apps: RwLock<Vec<IndexedApp>>,
-    enable_pinyin: bool,
+    enable_pinyin: AtomicBool,
 }
 
 impl AppSearchProvider {
@@ -37,8 +38,13 @@ impl AppSearchProvider {
         let indexed = discovered.into_iter().map(build_indexed_app).collect();
         Self {
             apps: RwLock::new(indexed),
-            enable_pinyin,
+            enable_pinyin: AtomicBool::new(enable_pinyin),
         }
+    }
+
+    /// 运行期热切换中文拼音/首字母检索开关
+    pub fn set_enable_pinyin(&self, enabled: bool) {
+        self.enable_pinyin.store(enabled, Ordering::Relaxed);
     }
 
     /// 后台重新扫描并热替换应用索引
@@ -56,6 +62,10 @@ impl AppSearchProvider {
 impl SearchProvider for AppSearchProvider {
     fn id(&self) -> &'static str {
         "apps"
+    }
+
+    fn tier_bonus(&self) -> i64 {
+        2000
     }
 
     fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchItem>> {
@@ -78,7 +88,7 @@ impl SearchProvider for AppSearchProvider {
             if app.name.to_ascii_lowercase() == trimmed_lower {
                 best = Some(best.unwrap_or(0).max(520));
             }
-            if self.enable_pinyin {
+            if self.enable_pinyin.load(Ordering::Relaxed) {
                 if let Some(s) = score_text(&pattern, &mut matcher, &mut buf, &app.pinyin_initials, 90) {
                     let bonus = if app.pinyin_initials == trimmed_lower {
                         260
@@ -160,10 +170,13 @@ fn build_indexed_app(app: DiscoveredApp) -> IndexedApp {
 fn to_item(app: &IndexedApp, score: i64) -> SearchItem {
     SearchItem {
         id: app.id.clone(),
+        provider_id: "apps".to_string(),
         title: app.name.clone(),
         subtitle: app.subtitle.clone(),
         kind: ItemKind::Application,
+        badge: ItemKind::Application.default_badge().to_string(),
         score,
+        execution_mode: ExecutionMode::Background,
         primary_action: SearchAction::OpenPath(app.launch_path.clone()),
         secondary_actions: vec![SearchAction::RevealInExplorer(app.launch_path.clone())],
     }

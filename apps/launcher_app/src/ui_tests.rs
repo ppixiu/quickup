@@ -7,11 +7,12 @@ use crate::icon_cache::NativeIconCache;
 use crate::icons::FileCategory;
 use crate::preview_panel::{PreviewContent, load_file_preview};
 use crate::quick_bar::{DismissQuickBar, QuickBarView, SelectNext, SelectPrev, bind_quick_bar_keys};
-use crate::tray_menu::{TRAY_MENU_H, TRAY_MENU_W, TrayMenuActions, TrayMenuView, bind_tray_menu_keys};
+use crate::tray_menu::{TRAY_MENU_H, TRAY_MENU_W, TrayMenuView, bind_tray_menu_keys};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::{
     AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, point, px, rgb, size,
 };
+use launcher_core::CommandBus;
 use launcher_core::config::{AccentPreset, AppPaths};
 use launcher_core::engine::LauncherEngine;
 use std::path::Path;
@@ -107,8 +108,6 @@ async fn quick_bar_renders_and_handles_keyboard_actions(cx: &mut TestAppContext)
         bind_quick_bar_keys(cx);
     });
 
-    let open_settings_cb: Arc<dyn Fn(&mut gpui_kit::App) + Send + Sync> = Arc::new(|_| {});
-    let open_full_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
     let eng_clone = engine.clone();
 
     let (window, view) = cx
@@ -121,9 +120,7 @@ async fn quick_bar_renders_and_handles_keyboard_actions(cx: &mut TestAppContext)
                 },
                 cx,
                 move |window, cx| {
-                    cx.new(|cx| {
-                        QuickBarView::new(eng_clone, open_settings_cb, open_full_cb, window, cx)
-                    })
+                    cx.new(|cx| QuickBarView::new(eng_clone, CommandBus::noop(), window, cx))
                 },
             )
         })
@@ -164,8 +161,6 @@ async fn quick_bar_context_menu_dismisses_cleanly(cx: &mut TestAppContext) {
         bind_quick_bar_keys(cx);
     });
 
-    let open_settings_cb: Arc<dyn Fn(&mut gpui_kit::App) + Send + Sync> = Arc::new(|_| {});
-    let open_full_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
     let eng_clone = engine.clone();
 
     let (window, view) = cx
@@ -178,9 +173,7 @@ async fn quick_bar_context_menu_dismisses_cleanly(cx: &mut TestAppContext) {
                 },
                 cx,
                 move |window, cx| {
-                    cx.new(|cx| {
-                        QuickBarView::new(eng_clone, open_settings_cb, open_full_cb, window, cx)
-                    })
+                    cx.new(|cx| QuickBarView::new(eng_clone, CommandBus::noop(), window, cx))
                 },
             )
         })
@@ -230,7 +223,7 @@ async fn tray_menu_fits_content_without_excess_blank_area(cx: &mut TestAppContex
     paths.ensure_dirs().expect("ensure dirs");
     let engine = Arc::new(LauncherEngine::bootstrap(paths).expect("bootstrap engine"));
     let (sys_handle, _sys_rx) =
-        platform_win::spawn_system_thread("Ctrl+Ctrl".to_string()).expect("spawn sys thread");
+        launcher_platform::spawn_system_thread("Ctrl+Ctrl".to_string()).expect("spawn sys thread");
 
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -249,18 +242,7 @@ async fn tray_menu_fits_content_without_excess_blank_area(cx: &mut TestAppContex
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        TrayMenuView::new(
-                            eng_clone,
-                            sys_handle,
-                            TrayMenuActions {
-                                on_toggle_qb: Arc::new(|| {}),
-                                on_open_full: Arc::new(|_| {}),
-                                on_open_settings: Arc::new(|_| {}),
-                                on_quit: Arc::new(|_| {}),
-                            },
-                            window,
-                            cx,
-                        )
+                        TrayMenuView::new(eng_clone, sys_handle, CommandBus::noop(), window, cx)
                     })
                 },
             )

@@ -24,12 +24,17 @@ fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// 单实例生命周期守卫（持有句柄直至主进程退出）
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 单实例生命周期守卫（持有句柄直至主进程退出，安全协调监听线程退场后再释放句柄）
 pub struct SingleInstanceGuard {
     #[cfg(windows)]
     mutex_handle: isize,
     #[cfg(windows)]
     event_handle: isize,
+    shutdown: Arc<AtomicBool>,
+    listener_join: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl SingleInstanceGuard {
@@ -42,7 +47,12 @@ impl SingleInstanceGuard {
             let m_name = to_wide(MUTEX_NAME);
             let Ok(h_mutex) = CreateMutexW(None, false, PCWSTR(m_name.as_ptr())) else {
                 // 极端异常下放行避免阻塞启动
-                return Some(Self { mutex_handle: 0, event_handle: 0 });
+                return Some(Self {
+                    mutex_handle: 0,
+                    event_handle: 0,
+                    shutdown: Arc::new(AtomicBool::new(false)),
+                    listener_join: std::sync::Mutex::new(None),
+                });
             };
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(h_mutex);
@@ -67,11 +77,16 @@ impl SingleInstanceGuard {
             Some(Self {
                 mutex_handle: h_mutex.0 as isize,
                 event_handle: h_event,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                listener_join: std::sync::Mutex::new(None),
             })
         }
         #[cfg(not(windows))]
         {
-            Some(Self {})
+            Some(Self {
+                shutdown: Arc::new(AtomicBool::new(false)),
+                listener_join: std::sync::Mutex::new(None),
+            })
         }
     }
 
@@ -83,19 +98,26 @@ impl SingleInstanceGuard {
             if ev_raw == 0 {
                 return;
             }
-            let _ = std::thread::Builder::new()
+            let shutdown = self.shutdown.clone();
+            if let Ok(join) = std::thread::Builder::new()
                 .name("quickup-single-instance-wake".to_string())
                 .spawn(move || unsafe {
                     let handle = HANDLE(ev_raw as *mut std::ffi::c_void);
                     loop {
                         let wait = WaitForSingleObject(handle, INFINITE);
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
                         if wait.0 == 0 {
                             on_wake();
                         } else {
                             break;
                         }
                     }
-                });
+                })
+            {
+                *self.listener_join.lock().unwrap() = Some(join);
+            }
         }
         #[cfg(not(windows))]
         let _ = on_wake;
@@ -104,10 +126,17 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         #[cfg(windows)]
         unsafe {
             if self.event_handle != 0 {
-                let _ = CloseHandle(HANDLE(self.event_handle as *mut std::ffi::c_void));
+                let h = HANDLE(self.event_handle as *mut std::ffi::c_void);
+                // 先唤醒阻塞等待线程并等待其安全退出，再关闭 Event 句柄，杜绝 Wait/Close 竞态 UB
+                let _ = SetEvent(h);
+                if let Some(join) = self.listener_join.lock().unwrap().take() {
+                    let _ = join.join();
+                }
+                let _ = CloseHandle(h);
             }
             if self.mutex_handle != 0 {
                 let _ = CloseHandle(HANDLE(self.mutex_handle as *mut std::ffi::c_void));

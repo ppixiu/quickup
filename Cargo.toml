@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.2"
+version = "1.1.0"
 edition = "2024"
 
 [workspace.dependencies]
@@ -15,6 +15,7 @@ edition = "2024"
 file_index = { path = "crates/file_index" }
 launcher_protocol = { path = "crates/launcher_protocol" }
 launcher_core = { path = "crates/launcher_core" }
+launcher_platform = { path = "crates/launcher_platform" }
 platform_win = { path = "crates/platform_win" }
 
 # UI 框架

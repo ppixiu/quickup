@@ -10,6 +10,7 @@ use crate::hotkey::{
 use anyhow::{Context, Result};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -19,6 +20,26 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEv
 /// 自定义线程消息 ID，用于唤醒 `GetMessageW` 立即处理热更新或录制状态切换
 #[cfg(windows)]
 const WM_APP_SYNC_CMD: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
+/// 全局热键绑定的逻辑动作标识（支持多组热键共存与独立热重绑）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeyAction {
+    ToggleQuickBar,
+    StartCapture,
+    PinClipboard,
+    OpenClipboardHistory,
+}
+
+impl HotkeyAction {
+    fn to_system_event(self) -> SystemEvent {
+        match self {
+            Self::ToggleQuickBar => SystemEvent::ToggleQuickBar,
+            Self::StartCapture => SystemEvent::StartCapture,
+            Self::PinClipboard => SystemEvent::PinClipboard,
+            Self::OpenClipboardHistory => SystemEvent::OpenClipboardHistory,
+        }
+    }
+}
 
 /// 快捷键录制会话发回设置页的实时事件
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +56,10 @@ pub enum HotkeyRecordEvent {
 }
 
 enum SystemCommand {
-    UpdateQuickBarHotkey(HotkeyBinding),
+    UpdateHotkey {
+        action: HotkeyAction,
+        binding: Option<HotkeyBinding>,
+    },
     StartRecording(flume::Sender<HotkeyRecordEvent>),
     StopRecording,
     FinishRecordingProbe {
@@ -51,6 +75,8 @@ enum SystemCommand {
         width: u32,
         height: u32,
     },
+    SetMouseDismissEnabled(bool),
+    Shutdown,
 }
 
 struct RecordingSession {
@@ -59,7 +85,7 @@ struct RecordingSession {
 }
 
 struct HookContext {
-    detector: Mutex<DoubleTapDetector>,
+    detector: Mutex<(Option<HotkeyAction>, DoubleTapDetector)>,
     recording: Mutex<Option<RecordingSession>>,
     tx: flume::Sender<SystemEvent>,
     cmd_tx: flume::Sender<SystemCommand>,
@@ -91,13 +117,35 @@ pub struct SystemThreadHandle {
 }
 
 impl SystemThreadHandle {
-    /// 运行期热更新快搜框唤醒快捷键（支持常规组合键与 `Ctrl+Ctrl` 等双击修饰键）
-    pub fn update_quick_bar_hotkey(&self, spec: &str) -> Result<()> {
-        let binding = parse_hotkey_binding(spec)?;
-        let _ = self.cmd_tx.send(SystemCommand::UpdateQuickBarHotkey(binding));
+    /// 运行期热更新任意命名动作的全局快捷键（支持组合键与双击修饰键）
+    pub fn update_hotkey(&self, action: HotkeyAction, spec: &str) -> Result<()> {
+        let binding = if spec.trim().is_empty() {
+            None
+        } else {
+            Some(parse_hotkey_binding(spec)?)
+        };
+        let _ = self
+            .cmd_tx
+            .send(SystemCommand::UpdateHotkey { action, binding });
         #[cfg(windows)]
         wake_system_thread(self.win32_tid.load(Ordering::Acquire));
         Ok(())
+    }
+
+    /// 按需启停外部点击隐藏所需的 `WH_MOUSE_LL` 钩子（弹窗隐藏时自动卸载，空闲期零鼠标拦截开销）
+    pub fn set_mouse_dismiss_enabled(&self, enabled: bool) {
+        let _ = self
+            .cmd_tx
+            .send(SystemCommand::SetMouseDismissEnabled(enabled));
+        #[cfg(windows)]
+        wake_system_thread(self.win32_tid.load(Ordering::Acquire));
+    }
+
+    /// 通知独立 Win32 系统线程优雅退出并卸载所有全局钩子与托盘资源
+    pub fn shutdown(&self) {
+        let _ = self.cmd_tx.send(SystemCommand::Shutdown);
+        #[cfg(windows)]
+        wake_system_thread(self.win32_tid.load(Ordering::Acquire));
     }
 
     /// 进入底层无冲突快捷键录制模式（暂停自身热键并拦截系统/第三方快捷键防止误触发）
@@ -192,7 +240,7 @@ fn run_system_loop(
 
     // 初始化低级键盘钩子共享上下文（兼顾双击修饰键唤醒与无冲突快捷键录制）
     let _ = HOOK_CTX.set(HookContext {
-        detector: Mutex::new(DoubleTapDetector::default()),
+        detector: Mutex::new((None, DoubleTapDetector::default())),
         recording: Mutex::new(None),
         tx: tx.clone(),
         cmd_tx,
@@ -200,9 +248,11 @@ fn run_system_loop(
     });
 
     let hk_manager = GlobalHotKeyManager::new().context("初始化全局热键管理器失败")?;
-    let mut saved_binding = initial_binding;
-    let mut active_combo: Option<HotKey> = None;
-    apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
+    let mut saved_bindings: HashMap<HotkeyAction, HotkeyBinding> = HashMap::new();
+    saved_bindings.insert(HotkeyAction::ToggleQuickBar, initial_binding);
+    let mut active_combos: HashMap<HotkeyAction, HotKey> = HashMap::new();
+    let mut id_to_action: HashMap<u32, HotkeyAction> = HashMap::new();
+    rebind_all_hotkeys(&hk_manager, &saved_bindings, &mut active_combos, &mut id_to_action);
 
     let tray = TrayIconBuilder::new()
         .with_tooltip("QuickUp 桌面快速启动器")
@@ -213,33 +263,41 @@ fn run_system_loop(
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, GetMessageW, MSG, SetWindowsHookExW, TranslateMessage,
-            UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+            DispatchMessageW, GetMessageW, HHOOK, MSG, PostQuitMessage, SetWindowsHookExW,
+            TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
         };
         let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), None, 0) }
             .ok();
         if hook.is_none() {
             tracing::warn!("安装 WH_KEYBOARD_LL 钩子失败，双击修饰键快捷键将不可用");
         }
-        let mouse_hook =
-            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), None, 0) }.ok();
+        // 按需安装 WH_MOUSE_LL：仅当快搜框或托盘菜单可见时挂钩，空闲态零鼠标拦截开销
+        let mut mouse_hook: Option<HHOOK> = None;
 
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
             if msg.message == WM_APP_SYNC_CMD {
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
-                        SystemCommand::UpdateQuickBarHotkey(next) => {
-                            saved_binding = next;
-                            apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
+                        SystemCommand::UpdateHotkey { action, binding } => {
+                            if let Some(b) = binding {
+                                saved_bindings.insert(action, b);
+                            } else {
+                                saved_bindings.remove(&action);
+                            }
+                            rebind_all_hotkeys(
+                                &hk_manager,
+                                &saved_bindings,
+                                &mut active_combos,
+                                &mut id_to_action,
+                            );
                         }
                         SystemCommand::StartRecording(reply_tx) => {
-                            // 暂停 QuickUp 自身热键，既防自触发也避免冲突探测把自身误判为外部占用
-                            if let Some(prev) = active_combo.take() {
-                                let _ = hk_manager.unregister(prev);
-                            }
+                            unregister_all_hotkeys(&hk_manager, &mut active_combos, &mut id_to_action);
                             if let Some(ctx) = HOOK_CTX.get() {
-                                ctx.detector.lock().unwrap().set_target(None);
+                                let mut det = ctx.detector.lock().unwrap();
+                                det.0 = None;
+                                det.1.set_target(None);
                                 *ctx.recording.lock().unwrap() = Some(RecordingSession {
                                     state: HotkeyRecorderState::default(),
                                     reply_tx,
@@ -250,21 +308,32 @@ fn run_system_loop(
                             if let Some(ctx) = HOOK_CTX.get() {
                                 *ctx.recording.lock().unwrap() = None;
                             }
-                            apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
+                            rebind_all_hotkeys(
+                                &hk_manager,
+                                &saved_bindings,
+                                &mut active_combos,
+                                &mut id_to_action,
+                            );
                         }
                         SystemCommand::FinishRecordingProbe { spec, reply_tx } => {
-                            // 趁自身热键仍处于暂停态，用 Win32 RegisterHotKey 精准探测外部全局占用
                             let conflict = check_hotkey_conflict(&spec);
                             let _ = reply_tx.send(HotkeyRecordEvent::Captured { spec, conflict });
-                            apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
+                            rebind_all_hotkeys(
+                                &hk_manager,
+                                &saved_bindings,
+                                &mut active_combos,
+                                &mut id_to_action,
+                            );
                         }
                         SystemCommand::ProbeHotkey { spec, reply_tx } => {
-                            // 临时解绑自身热键再探测，避免自身当前快捷键产生假阳性冲突
-                            if let Some(prev) = active_combo.take() {
-                                let _ = hk_manager.unregister(prev);
-                            }
+                            unregister_all_hotkeys(&hk_manager, &mut active_combos, &mut id_to_action);
                             let conflict = check_hotkey_conflict(&spec);
-                            apply_hotkey_binding(&hk_manager, &mut active_combo, saved_binding);
+                            rebind_all_hotkeys(
+                                &hk_manager,
+                                &saved_bindings,
+                                &mut active_combos,
+                                &mut id_to_action,
+                            );
                             let _ = reply_tx.send(conflict);
                         }
                         SystemCommand::UpdateTrayIcon { rgba, width, height } => {
@@ -272,6 +341,24 @@ fn run_system_loop(
                                 let _ = tray.set_icon(Some(icon));
                             }
                         }
+                        SystemCommand::SetMouseDismissEnabled(enable) => {
+                            let should_hook = enable || any_popup_visible();
+                            if should_hook && mouse_hook.is_none() {
+                                mouse_hook = unsafe {
+                                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), None, 0)
+                                }
+                                .ok();
+                            } else if !should_hook
+                                && let Some(h) = mouse_hook.take()
+                            {
+                                unsafe {
+                                    let _ = UnhookWindowsHookEx(h);
+                                }
+                            }
+                        }
+                        SystemCommand::Shutdown => unsafe {
+                            PostQuitMessage(0);
+                        },
                     }
                 }
             }
@@ -279,7 +366,7 @@ fn run_system_loop(
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            drain_platform_events(active_combo.map(|h| h.id()), &tx);
+            drain_platform_events(&id_to_action, &tx);
         }
 
         if let Some(h) = mouse_hook {
@@ -294,35 +381,73 @@ fn run_system_loop(
         }
     }
 
+    unregister_all_hotkeys(&hk_manager, &mut active_combos, &mut id_to_action);
     drop(hk_manager);
     Ok(())
 }
 
-/// 切换当前生效的全局快捷键（自动在 `GlobalHotKey` 与 `DoubleTapDetector` 间无缝切换）
-fn apply_hotkey_binding(
-    hk_manager: &GlobalHotKeyManager,
-    active_combo: &mut Option<HotKey>,
-    next: HotkeyBinding,
-) {
-    if let Some(prev) = active_combo.take() {
-        let _ = hk_manager.unregister(prev);
+#[cfg(windows)]
+fn any_popup_visible() -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    for slot in [&QUICK_BAR_HWND, &TRAY_MENU_HWND] {
+        let raw = slot.load(Ordering::Acquire);
+        if raw != 0 && unsafe { IsWindowVisible(HWND(raw as *mut std::ffi::c_void)).as_bool() } {
+            return true;
+        }
     }
-    match next {
-        HotkeyBinding::Combo(hk) => {
-            if let Some(ctx) = HOOK_CTX.get() {
-                ctx.detector.lock().unwrap().set_target(None);
+    false
+}
+
+fn unregister_all_hotkeys(
+    hk_manager: &GlobalHotKeyManager,
+    active_combos: &mut HashMap<HotkeyAction, HotKey>,
+    id_to_action: &mut HashMap<u32, HotkeyAction>,
+) {
+    for (_, hk) in active_combos.drain() {
+        let _ = hk_manager.unregister(hk);
+    }
+    id_to_action.clear();
+}
+
+/// 按注册表全量重绑所有命名全局快捷键（自动分派组合键与双击修饰键）
+fn rebind_all_hotkeys(
+    hk_manager: &GlobalHotKeyManager,
+    saved: &HashMap<HotkeyAction, HotkeyBinding>,
+    active_combos: &mut HashMap<HotkeyAction, HotKey>,
+    id_to_action: &mut HashMap<u32, HotkeyAction>,
+) {
+    unregister_all_hotkeys(hk_manager, active_combos, id_to_action);
+    let mut double_tap: Option<(HotkeyAction, crate::DoubleTapModifier)> = None;
+
+    for (&action, &binding) in saved {
+        match binding {
+            HotkeyBinding::Combo(hk) => {
+                if let Err(err) = hk_manager.register(hk) {
+                    tracing::warn!(?action, error = %err, "注册组合快捷键失败（可能与其他程序冲突）");
+                } else {
+                    id_to_action.insert(hk.id(), action);
+                    active_combos.insert(action, hk);
+                }
             }
-            if let Err(err) = hk_manager.register(hk) {
-                tracing::warn!(error = %err, "注册组合快捷键失败（可能与其他程序冲突）");
-            } else {
-                *active_combo = Some(hk);
+            HotkeyBinding::DoubleTap(modifier) => {
+                double_tap = Some((action, modifier));
+                tracing::info!(?action, hotkey = modifier.display_name(), "已激活双击修饰键唤醒");
             }
         }
-        HotkeyBinding::DoubleTap(modifier) => {
-            if let Some(ctx) = HOOK_CTX.get() {
-                ctx.detector.lock().unwrap().set_target(Some(modifier));
+    }
+
+    if let Some(ctx) = HOOK_CTX.get() {
+        let mut det = ctx.detector.lock().unwrap();
+        match double_tap {
+            Some((action, modifier)) => {
+                det.0 = Some(action);
+                det.1.set_target(Some(modifier));
             }
-            tracing::info!(hotkey = modifier.display_name(), "已激活双击修饰键唤醒");
+            None => {
+                det.0 = None;
+                det.1.set_target(None);
+            }
         }
     }
 }
@@ -377,10 +502,11 @@ unsafe extern "system" fn keyboard_ll_proc(
                     return unsafe { CallNextHookEx(None, code, wparam, lparam) };
                 }
 
-                if let Ok(mut detector) = ctx.detector.try_lock()
-                    && detector.on_key_event(kb.vkCode, is_down, Instant::now())
+                if let Ok(mut det) = ctx.detector.try_lock()
+                    && det.1.on_key_event(kb.vkCode, is_down, Instant::now())
+                    && let Some(action) = det.0
                 {
-                    let _ = ctx.tx.send(SystemEvent::ToggleQuickBar);
+                    let _ = ctx.tx.send(action.to_system_event());
                 }
             }
         }
@@ -405,6 +531,7 @@ unsafe extern "system" fn mouse_ll_proc(
         let msg = wparam.0 as u32;
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
             let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            let mut hid_any = false;
             for slot in [&QUICK_BAR_HWND, &TRAY_MENU_HWND] {
                 let raw_hwnd = slot.load(Ordering::Acquire);
                 if raw_hwnd == 0 {
@@ -422,19 +549,29 @@ unsafe extern "system" fn mouse_ll_proc(
                             unsafe {
                                 let _ = ShowWindowAsync(hwnd, SW_HIDE);
                             }
+                            hid_any = true;
                         }
                     }
                 }
+            }
+            if hid_any && let Some(ctx) = HOOK_CTX.get() {
+                let _ = ctx.cmd_tx.send(SystemCommand::SetMouseDismissEnabled(false));
+                wake_system_thread(ctx.win32_tid.load(Ordering::Acquire));
             }
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-fn drain_platform_events(active_combo_id: Option<u32>, tx: &flume::Sender<SystemEvent>) {
+fn drain_platform_events(
+    id_to_action: &HashMap<u32, HotkeyAction>,
+    tx: &flume::Sender<SystemEvent>,
+) {
     while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-        if ev.state == HotKeyState::Pressed && Some(ev.id) == active_combo_id {
-            let _ = tx.send(SystemEvent::ToggleQuickBar);
+        if ev.state == HotKeyState::Pressed
+            && let Some(&action) = id_to_action.get(&ev.id)
+        {
+            let _ = tx.send(action.to_system_event());
         }
     }
     while let Ok(ev) = TrayIconEvent::receiver().try_recv() {

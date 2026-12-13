@@ -70,6 +70,7 @@ impl FileCategory {
                     extensions: Vec::new(),
                     dirs_only: true,
                     sort_mode,
+                    enable_pinyin: true,
                 };
             }
             Self::Document => &[
@@ -90,6 +91,7 @@ impl FileCategory {
             extensions: exts.iter().map(|s| (*s).to_string()).collect(),
             dirs_only: false,
             sort_mode,
+            enable_pinyin: true,
         }
     }
 }

@@ -7,7 +7,7 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use image::{Frame, RgbaImage};
 use launcher_core::config::{AccentPreset, AppearanceConfig, ThemePreference};
-use platform_win::SystemThreadHandle;
+use launcher_platform::SystemThreadHandle;
 use std::sync::{Arc, OnceLock};
 
 const BRAND_PNG_256: &[u8] = include_bytes!("../../../assets/quickup_icon.png");
@@ -40,7 +40,7 @@ pub fn build_tray_icon_rgba(appearance: &AppearanceConfig) -> Option<(Vec<u8>, u
         let accent_r = ((hex >> 16) & 0xFF) as u8;
         let accent_g = ((hex >> 8) & 0xFF) as u8;
         let accent_b = (hex & 0xFF) as u8;
-        let ring = if platform_win::is_windows_taskbar_dark_mode() {
+        let ring = if launcher_platform::is_taskbar_dark_mode() {
             [24u8, 24, 28, 255]
         } else {
             [255u8, 255, 255, 255]
@@ -67,7 +67,7 @@ pub fn resolve_theme_mode(pref: ThemePreference) -> ThemeMode {
         ThemePreference::Light => ThemeMode::Light,
         ThemePreference::Dark => ThemeMode::Dark,
         ThemePreference::System => {
-            if platform_win::is_windows_apps_dark_mode() {
+            if launcher_platform::is_system_dark_mode() {
                 ThemeMode::Dark
             } else {
                 ThemeMode::Light
